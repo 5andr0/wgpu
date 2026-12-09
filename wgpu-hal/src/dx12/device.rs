@@ -37,6 +37,16 @@ use crate::{
 // this has to match Naga's HLSL backend, and also needs to be null-terminated
 const NAGA_LOCATION_SEMANTIC: &[u8] = c"LOC".to_bytes();
 
+/// sib1133 (d2rvs): sampler index buffers shared by content, default on.
+fn sampler_index_share() -> bool {
+    let on = std::env::var("D2R_SAMPLER_TABLE_SHARE").map_or(true, |v| v.trim() != "0");
+    std::eprintln!(
+        "sib1133: sampler index tables {} (D2R_SAMPLER_TABLE_SHARE=0 = one buffer per bind group)",
+        if on { "shared by content" } else { "per bind group" }
+    );
+    on
+}
+
 impl super::Device {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -229,6 +239,8 @@ impl super::Device {
             shader_cache: Default::default(),
             counters: Default::default(),
             limits: limits.clone(),
+            sampler_index_share: sampler_index_share(),
+            sampler_index_cache: Default::default(),
         })
     }
 
@@ -277,6 +289,7 @@ impl super::Device {
     }
 
     /// When generating the vertex shader, the fragment stage must be passed if it exists!
+    /// (d2r clientload1300: create_render_pipeline may call this for the vertex stage on a scoped thread.)
     /// Otherwise, the generated HLSL may be incorrect since the fragment shader inputs are
     /// allowed to be a subset of the vertex outputs.
     fn load_shader(
@@ -285,7 +298,7 @@ impl super::Device {
         layout: &super::PipelineLayout,
         naga_stage: naga::ShaderStage,
         fragment_stage: Option<&crate::ProgrammableStage<super::ShaderModule>>,
-    ) -> Result<super::CompiledShader, crate::PipelineError> {
+    ) -> Result<super::LoadedShader385, crate::PipelineError> {
         let stage_bit = auxil::map_naga_stage(naga_stage);
 
         let needs_temp_options = stage.zero_initialize_workgroup_memory
@@ -365,13 +378,21 @@ impl super::Device {
                     let mut source = String::new();
                     let mut writer =
                         hlsl::Writer::new(&mut source, naga_options, &pipeline_options);
+                    // map-perf891b: the NVIDIA D3D12 compiler keeps `[noinline]` helpers as
+                    // real calls through memory. Inline them only where naga proves DXC's
+                    // precise propagation stays on controlled or exact operations.
+                    writer.set_experimental_arithmetic_control_inline_isolated(
+                        naga_options.experimental_arithmetic_control_out_results,
+                    );
 
                     profiling::scope!("naga::back::hlsl::write");
+                    let hlsl300 = std::time::Instant::now();
                     let mut reflection_info = writer
                         .write(&module, &info, frag_ep.as_ref())
                         .map_err(|e| {
                             crate::PipelineError::Linkage(stage_bit, format!("HLSL: {e:?}"))
                         })?;
+                    HLSL300_US.fetch_add(hlsl300.elapsed().as_micros() as u64, core::sync::atomic::Ordering::Relaxed);
 
                     assert_eq!(reflection_info.entry_point_names.len(), 1);
 
@@ -392,6 +413,7 @@ impl super::Device {
                     entry_point,
                     stage: naga_stage,
                     shader_model: naga_options.shader_model,
+                    denormal_mode: self.compiler_container.denormal_mode(),
                 }
             }
             super::ShaderModuleSource::HlslPassthrough(passthrough) => ShaderCacheKey {
@@ -399,11 +421,12 @@ impl super::Device {
                 entry_point: stage.entry_point.to_string(),
                 stage: naga_stage,
                 shader_model: naga_options.shader_model,
+                denormal_mode: self.compiler_container.denormal_mode(),
             },
             super::ShaderModuleSource::DxilPassthrough(passthrough) => {
-                return Ok(super::CompiledShader::Precompiled(
+                return Ok(super::LoadedShader385::new385(super::CompiledShader::Precompiled(
                     passthrough.shader.clone(),
-                ))
+                ), None))
             }
         };
 
@@ -412,7 +435,7 @@ impl super::Device {
             let nr_of_shaders_compiled = shader_cache.nr_of_shaders_compiled;
             if let Some(value) = shader_cache.entries.get_mut(&key) {
                 value.last_used = nr_of_shaders_compiled;
-                return Ok(value.shader.clone());
+                return Ok(super::LoadedShader385::new385(value.shader.clone(), Some(&key)));
             }
         }
 
@@ -431,8 +454,10 @@ impl super::Device {
             &key.entry_point,
             stage_bit,
             &full_stage,
+            key.shader_model,
         )?;
 
+        let loaded385 = super::LoadedShader385::new385(compiled_shader.clone(), Some(&key));
         {
             let mut shader_cache = self.shader_cache.lock();
             shader_cache.nr_of_shaders_compiled += 1;
@@ -443,15 +468,26 @@ impl super::Device {
             };
             shader_cache.entries.insert(key, value);
 
-            // Retain all entries that have been used since we compiled the last 100 shaders.
-            if shader_cache.entries.len() > 200 {
+            // loadperf1204: retain up to 2048 shaders (evicting down to 1024) so Act-to-Act
+            // travel hits in-RAM compiled shaders instead of re-reading DxilCache300.
+            // D2R_SHADER_CACHE_CAP1204=200 restores the former 200/100 threshold.
+            static SHADER_CACHE_CAP1204: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let cap = *SHADER_CACHE_CAP1204.get_or_init(|| {
+                std::env::var("D2R_SHADER_CACHE_CAP1204")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .filter(|&n| n >= 64)
+                    .unwrap_or(2048)
+            });
+            if shader_cache.entries.len() > cap {
+                let keep = (cap / 2) as u32;
                 shader_cache
                     .entries
-                    .retain(|_, v| v.last_used >= nr_of_shaders_compiled - 100);
+                    .retain(|_, v| v.last_used >= nr_of_shaders_compiled.saturating_sub(keep));
             }
         }
 
-        Ok(compiled_shader)
+        Ok(loaded385)
     }
 
     pub fn raw_device(&self) -> &Direct3D12::ID3D12Device {
@@ -831,6 +867,8 @@ impl crate::Device for super::Device {
             temp: super::Temp::default(),
             end_of_pass_timer_query: None,
             counters: Arc::clone(&self.counters),
+            tail1253: Default::default(),
+            log1253: Vec::new(),
         })
     }
 
@@ -1479,6 +1517,7 @@ impl crate::Device for super::Device {
             },
             bind_group_infos,
             naga_options: hlsl::Options {
+                experimental_arithmetic_control_out_results: self.compiler_container.qualified_out_results300(),
                 shader_model: self.shared.private_caps.shader_model,
                 binding_map,
                 fake_missing_bindings: false,
@@ -1760,12 +1799,22 @@ impl crate::Device for super::Device {
         }
 
         let sampler_index_buffer = if !sampler_indexes.is_empty() {
+            let mut cache = self.sampler_index_cache.lock();
+            let shared = match self
+                .sampler_index_share
+                .then(|| cache.tables.get(&sampler_indexes))
+                .flatten()
+            {
+                Some(shared) => Arc::clone(shared),
+                None => {
             let buffer_size = (sampler_indexes.len() * size_of::<u32>()) as u64;
 
-            let label = if let Some(label) = desc.label {
-                Cow::Owned(format!("{label} (Internal Sampler Index Buffer)"))
-            } else {
-                Cow::Borrowed("Internal Sampler Index Buffer")
+            let label = match (desc.label, self.sampler_index_share) {
+                (Some(label), true) => {
+                    Cow::Owned(format!("{label} (Internal Sampler Index Buffer, shared)"))
+                }
+                (Some(label), false) => Cow::Owned(format!("{label} (Internal Sampler Index Buffer)")),
+                (None, _) => Cow::Borrowed("Internal Sampler Index Buffer"),
             };
 
             let buffer_desc = crate::BufferDescriptor {
@@ -1796,6 +1845,29 @@ impl crate::Device for super::Device {
             // The unmapping is not needed, as all memory is coherent in d3d12, but lets be nice to our address space.
             unsafe { buffer.Unmap(0, None) };
 
+            let shared = Arc::new(super::SharedSamplerIndexBuffer {
+                key: sampler_indexes.clone(),
+                raw: super::SamplerIndexBuffer { buffer, allocation },
+            });
+            if self.sampler_index_share {
+                cache
+                    .tables
+                    .insert(sampler_indexes.clone(), Arc::clone(&shared));
+            }
+            shared
+                }
+            };
+            cache.groups += 1;
+            let tables = cache.tables.len();
+            if self.sampler_index_share && tables >= 2 * cache.reported.max(8) {
+                cache.reported = tables;
+                std::eprintln!(
+                    "sib1133: {tables} distinct sampler index tables for {} bind groups",
+                    cache.groups
+                );
+            }
+            drop(cache);
+
             let srv_desc = Direct3D12::D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: Dxgi::Common::DXGI_FORMAT_UNKNOWN,
                 ViewDimension: Direct3D12::D3D12_SRV_DIMENSION_BUFFER,
@@ -1816,12 +1888,12 @@ impl crate::Device for super::Device {
 
             unsafe {
                 self.raw
-                    .CreateShaderResourceView(&buffer, Some(&srv_desc), srv)
+                    .CreateShaderResourceView(&shared.raw.buffer, Some(&srv_desc), srv)
             };
 
             cpu_views.as_mut().unwrap().stage.push(srv);
 
-            Some(super::SamplerIndexBuffer { buffer, allocation })
+            Some(shared)
         } else {
             None
         };
@@ -1855,9 +1927,18 @@ impl crate::Device for super::Device {
             self.shared.heap_views.free_slice(dual);
         }
 
-        if let Some(sampler_buffer) = group.sampler_index_buffer {
-            suballocation::DeviceAllocationContext::from(self)
-                .free_resource(sampler_buffer.buffer, sampler_buffer.allocation);
+        if let Some(shared) = group.sampler_index_buffer {
+            // The cache lock orders this against a create that clones the entry.
+            let mut cache = self.sampler_index_cache.lock();
+            cache.groups -= 1;
+            if Arc::strong_count(&shared) == 2 && cache.tables.get(&shared.key).is_some_and(|e| Arc::ptr_eq(e, &shared)) {
+                cache.tables.remove(&shared.key);
+            }
+            if let Ok(last) = Arc::try_unwrap(shared) {
+                drop(cache);
+                suballocation::DeviceAllocationContext::from(self)
+                    .free_resource(last.raw.buffer, last.raw.allocation);
+            }
         }
 
         self.counters.bind_groups.sub(1);
@@ -1914,6 +1995,7 @@ impl crate::Device for super::Device {
             super::PipelineCache,
         >,
     ) -> Result<super::RenderPipeline, crate::PipelineError> {
+        let t300 = std::time::Instant::now(); // d2r clientload1300 pipeline profile (see pipeline_line300)
         let mut shader_stages = wgt::ShaderStages::empty();
         let (topology_class, topology) = conv::map_topology(desc.primitive.topology);
         let mut rtv_formats = [Dxgi::Common::DXGI_FORMAT_UNKNOWN;
@@ -1955,10 +2037,49 @@ impl crate::Device for super::Device {
             },
         };
 
+        // d2r clientload1300 (cold DXIL 0130; local authored patch, not for upstream): with a vertex and a fragment
+        // stage, the vertex shader is translated and compiled on a scoped thread while this thread does the fragment
+        // shader, so a cold DXIL cache runs two DXC compiles at once. Same shaders, same order of the results.
+        // D2R_DXC_STAGES_PARALLEL300=0: one after the other, as before.
+        let mut early_vs300: Option<Result<super::LoadedShader385, crate::PipelineError>> = None;
         let blob_fs = match desc.fragment_stage {
             Some(ref stage) => {
                 shader_stages |= wgt::ShaderStages::FRAGMENT;
-                Some(self.load_shader(stage, desc.layout, naga::ShaderStage::Fragment, None)?)
+                match &desc.vertex_processor {
+                    &crate::VertexProcessor::Standard { ref vertex_stage, .. }
+                        if stages_parallel300() && !shader_compilation::dxil_memcache_warm1204() =>
+                    {
+                        struct Send300<T>(T);
+                        // SAFETY: the device, descriptor and modules are only read; wgpu-core already creates
+                        // pipelines of one device from several threads, and the scope joins before they are used.
+                        unsafe impl<T> Send for Send300<T> {}
+                        impl<T> Send300<T> {
+                            fn get(self) -> T {
+                                self.0
+                            }
+                        }
+                        let env = Send300((self, vertex_stage, desc.layout, desc.fragment_stage.as_ref()));
+                        let name = std::thread::current().name().map_or_else(|| "pipeline vs".to_string(), |n| format!("{n} vs"));
+                        let (fs, vs) = std::thread::scope(|scope| {
+                            let h = std::thread::Builder::new().name(name).spawn_scoped(scope, move || {
+                                let (device, vertex_stage, layout, fragment) = env.get();
+                                Send300(device.load_shader(vertex_stage, layout, naga::ShaderStage::Vertex, fragment))
+                            });
+                            let fs = self.load_shader(stage, desc.layout, naga::ShaderStage::Fragment, None);
+                            let vs = match h {
+                                Ok(h) => match h.join() {
+                                    Ok(vs) => Some(vs.get()),
+                                    Err(panic) => std::panic::resume_unwind(panic),
+                                },
+                                Err(_) => None, // no thread: the vertex shader is loaded below, as before
+                            };
+                            (fs, vs.map(Send300))
+                        });
+                        early_vs300 = vs.map(Send300::get);
+                        Some(fs?)
+                    }
+                    _ => Some(self.load_shader(stage, desc.layout, naga::ShaderStage::Fragment, None)?),
+                }
             }
             None => None,
         };
@@ -2056,9 +2177,9 @@ impl crate::Device for super::Device {
             mesh_shader: Default::default(),
         };
         let mut input_element_descs = Vec::new();
-        let blob_vs;
-        let blob_ts;
-        let blob_ms;
+        let mut blob_vs = None;
+        let mut blob_ts = None;
+        let mut blob_ms = None;
         let mut vertex_strides = [None; crate::MAX_VERTEX_BUFFERS];
         match &desc.vertex_processor {
             &crate::VertexProcessor::Standard {
@@ -2066,12 +2187,15 @@ impl crate::Device for super::Device {
                 ref vertex_stage,
             } => {
                 shader_stages |= wgt::ShaderStages::VERTEX;
-                blob_vs = Some(self.load_shader(
-                    vertex_stage,
-                    desc.layout,
-                    naga::ShaderStage::Vertex,
-                    desc.fragment_stage.as_ref(),
-                )?);
+                blob_vs = Some(match early_vs300.take() {
+                    Some(vs) => vs?,
+                    None => self.load_shader(
+                        vertex_stage,
+                        desc.layout,
+                        naga::ShaderStage::Vertex,
+                        desc.fragment_stage.as_ref(),
+                    )?,
+                });
 
                 for (i, (stride, vbuf)) in vertex_strides.iter_mut().zip(vertex_buffers).enumerate()
                 {
@@ -2156,6 +2280,7 @@ impl crate::Device for super::Device {
                 stream_desc.mesh_shader = blob_ms.as_ref().unwrap().create_native_shader();
             }
         };
+        let shaders300 = t300.elapsed();
         let raw: Direct3D12::ID3D12PipelineState =
             // If stream descriptors are available, use them as they are more flexible.
             if let Ok(device) = self.raw.cast::<Direct3D12::ID3D12Device2>() {
@@ -2181,8 +2306,9 @@ impl crate::Device for super::Device {
             raw.set_name(label)?;
         }
 
+        pipeline_line300("render", desc.label, t300.elapsed(), shaders300);
+        super::trace_pipeline385(desc.label, "render", &[&blob_vs, &blob_ts, &blob_ms, &blob_fs].into_iter().filter_map(|s|s.as_ref()).collect::<Vec<_>>())?;
         self.counters.render_pipelines.add(1);
-
         Ok(super::RenderPipeline {
             raw,
             layout: desc.layout.shared.clone(),
@@ -2203,8 +2329,10 @@ impl crate::Device for super::Device {
             super::PipelineCache,
         >,
     ) -> Result<super::ComputePipeline, crate::PipelineError> {
+        let t300 = std::time::Instant::now(); // d2r clientload1300 pipeline profile (see pipeline_line300)
         let blob_cs =
             self.load_shader(&desc.stage, desc.layout, naga::ShaderStage::Compute, None)?;
+        let shaders300 = t300.elapsed();
 
         let pair = {
             profiling::scope!("ID3D12Device::CreateComputePipelineState");
@@ -2231,8 +2359,9 @@ impl crate::Device for super::Device {
             raw.set_name(label)?;
         }
 
+        pipeline_line300("compute", desc.label, t300.elapsed(), shaders300);
+        super::trace_pipeline385(desc.label, "compute", &[&blob_cs])?;
         self.counters.compute_pipelines.add(1);
-
         Ok(super::ComputePipeline {
             raw,
             layout: desc.layout.shared.clone(),
@@ -2688,4 +2817,32 @@ impl crate::Device for super::Device {
 
         Ok(())
     }
+}
+
+/// d2r clientload1300 (cold DXIL 0130; local authored patch): D2R_DXC_STAGES_PARALLEL300=0 turns the parallel vertex
+/// stage off.
+fn stages_parallel300() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("D2R_DXC_STAGES_PARALLEL300").is_none_or(|v| v != "0"))
+}
+
+/// d2r clientload1300 (cold DXIL 0130; local authored patch): naga HLSL write time of this process (all threads).
+static HLSL300_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// d2r clientload1300 (cold DXIL 0130; local authored patch): one stderr line per pipeline that took 50 ms or more:
+/// its shaders (HLSL write, DXIL cache or DXC) and the driver's pipeline state creation. D2R_DXC_PROFILE300=0: none.
+fn pipeline_line300(kind: &str, label: Option<&str>, total: core::time::Duration, shaders: core::time::Duration) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if total.as_millis() < 50 || !*ON.get_or_init(|| std::env::var_os("D2R_DXC_PROFILE300").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let thread = std::thread::current();
+    eprintln!(
+        "hal300 {kind} pipeline {:.0} ms = shaders {:.0} ms + driver {:.0} ms on '{}' ({}); HLSL writes so far {:.2} s",
+        total.as_secs_f64() * 1e3,
+        shaders.as_secs_f64() * 1e3,
+        total.saturating_sub(shaders).as_secs_f64() * 1e3,
+        thread.name().unwrap_or("unnamed"),
+        label.unwrap_or("no label"),
+        HLSL300_US.load(core::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
+    );
 }

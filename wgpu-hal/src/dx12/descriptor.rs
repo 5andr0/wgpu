@@ -18,6 +18,11 @@ pub(super) struct DualHandle {
     count: u64,
 }
 
+/// d2rvs descheap1248: size and used descriptors of the shader-visible CBV/SRV/UAV heap
+/// (`heap_views`, the only [`GeneralHeap`]); read through [`super::shader_visible_views1248`].
+pub(super) static VIEWS_TOTAL1248: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub(super) static VIEWS_USED1248: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 impl fmt::Debug for DualHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DualHandle")
@@ -95,10 +100,18 @@ impl GeneralHeap {
     }
 
     pub(super) fn allocate_slice(&self, count: u64) -> Result<DescriptorIndex, crate::DeviceError> {
-        let range = self.ranges.lock().allocate_range(count).map_err(|err| {
-            log::error!("Unable to allocate descriptors: {err:?}");
+        let mut ranges = self.ranges.lock();
+        let range = ranges.allocate_range(count).map_err(|err| {
+            // d2rvs descheap1248: the fill state of the heap at the failure.
+            log::error!(
+                "Unable to allocate descriptors: {err:?} ({count} requested, {} free of {})",
+                ranges.total_available(),
+                self.total_handles
+            );
             crate::DeviceError::OutOfMemory
         })?;
+        VIEWS_TOTAL1248.store(self.total_handles, core::sync::atomic::Ordering::Relaxed);
+        VIEWS_USED1248.store(self.total_handles - ranges.total_available(), core::sync::atomic::Ordering::Relaxed);
         Ok(range.start)
     }
 
@@ -106,7 +119,9 @@ impl GeneralHeap {
     /// Do not use this with handles not given out by this `DescriptorHeapSlice`.
     pub(crate) fn free_slice(&self, handle: DualHandle) {
         let start = (handle.gpu.ptr - self.start.gpu.ptr) / self.handle_size;
-        self.ranges.lock().free_range(start..start + handle.count);
+        let mut ranges = self.ranges.lock();
+        ranges.free_range(start..start + handle.count);
+        VIEWS_USED1248.store(self.total_handles - ranges.total_available(), core::sync::atomic::Ordering::Relaxed);
     }
 }
 

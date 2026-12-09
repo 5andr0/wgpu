@@ -392,6 +392,12 @@ struct PrivateCapabilities {
     /// [`VK_KHR_shader_integer_dot_product`]: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_KHR_shader_integer_dot_product.html
     shader_integer_dot_product: bool,
 
+    /// True if the adapter supports `shaderFloatControls2` from
+    /// [`VK_KHR_shader_float_controls2`].
+    ///
+    /// [`VK_KHR_shader_float_controls2`]: https://registry.khronos.org/vulkan/specs/latest/man/html/VK_KHR_shader_float_controls2.html
+    shader_float_controls2: bool,
+
     /// True if this adapter supports 8-bit integers provided by the
     /// [`VK_KHR_shader_float16_int8`] extension (promoted to Vulkan 1.2).
     ///

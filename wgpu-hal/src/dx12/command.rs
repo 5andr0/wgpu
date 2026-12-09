@@ -1,4 +1,4 @@
-use alloc::vec::Vec;
+use alloc::{format, vec::Vec};
 use core::{mem, ops::Range};
 
 use windows::{
@@ -10,6 +10,7 @@ use windows::{
 };
 
 use super::conv;
+use super::passlog1253; // d2r bundles1253 command log
 use crate::{
     auxil::{
         self,
@@ -192,6 +193,7 @@ impl super::CommandEncoder {
             let list = self.list.as_ref().unwrap();
             let index = self.pass.dirty_root_elements.trailing_zeros();
             self.pass.dirty_root_elements ^= 1 << index;
+            crate::timing1253::count(crate::timing1253::N_ROOT_SETS, 1); // d2r bundles1253 (diagnostic count)
 
             match self.pass.root_elements[index as usize] {
                 super::RootElement::Empty => unreachable!(
@@ -389,10 +391,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
     type A = super::Api;
 
     unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
+        use crate::timing1253 as t1253; // d2r bundles1253 (diagnostic timing)
+        t1253::core_add(t1253::C_N_BEGIN, 1);
+        self.tail_choose_allocator1253()?; // d2r bundles1253 cut 6: second allocator while a list is parked
         let list = loop {
             if let Some(list) = self.free_lists.pop() {
                 // TODO: Is an error expected here and should we print it?
-                let reset_result = unsafe { list.Reset(&self.allocator, None) };
+                let t = t1253::begin();
+                let reset_result = unsafe { list.Reset(self.tail_allocator1253(), None) };
+                t1253::core_end(t1253::C_HAL_LIST_RESET, t);
                 if reset_result.is_ok() {
                     break Some(list);
                 }
@@ -404,11 +411,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
         let list = if let Some(list) = list {
             list
         } else {
+            t1253::core_add(t1253::C_N_CREATE, 1);
+            let _t = t1253::CoreSpan::new(t1253::C_HAL_LIST_CREATE);
             unsafe {
                 self.device.CreateCommandList(
                     0,
                     Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT,
-                    &self.allocator,
+                    self.tail_allocator1253(),
                     None,
                 )
             }
@@ -416,6 +425,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         };
 
         if let Some(label) = label {
+            let _t = t1253::CoreSpan::new(t1253::C_HAL_LIST_NAME);
             list.set_name(label)?;
         }
 
@@ -433,11 +443,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 self.free_lists.push(list);
             }
         }
+        self.tail_discard1253(); // d2r bundles1253 cut 6
+        self.log1253.clear();
     }
     unsafe fn end_encoding(&mut self) -> Result<super::CommandBuffer, crate::DeviceError> {
         let raw = self.list.take().unwrap();
         unsafe { raw.Close() }.into_device_result("GraphicsCommandList::close")?;
-        Ok(super::CommandBuffer { raw })
+        Ok(super::CommandBuffer { raw, log1253: mem::take(&mut self.log1253) })
     }
     unsafe fn reset_all<I: Iterator<Item = super::CommandBuffer>>(&mut self, command_buffers: I) {
         self.intermediate_copy_bufs.clear();
@@ -447,6 +459,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         if let Err(e) = unsafe { self.allocator.Reset() } {
             log::error!("ID3D12CommandAllocator::Reset() failed with {e}");
         }
+        self.tail_reset1253(); // d2r bundles1253 cut 6
     }
 
     unsafe fn transition_buffers<'a, T>(&mut self, barriers: T)
@@ -495,6 +508,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
 
         if !self.temp.barriers.is_empty() {
+            let n = self.temp.barriers.len();
+            self.note1253(|| format!("  BUF barriers {n}"));
             unsafe {
                 self.list
                     .as_ref()
@@ -513,6 +528,23 @@ impl crate::CommandEncoder for super::CommandEncoder {
         for barrier in barriers {
             let s0 = conv::map_texture_usage_to_state(barrier.usage.from);
             let s1 = conv::map_texture_usage_to_state(barrier.usage.to);
+            if passlog1253::recording() {
+                let t = barrier.texture;
+                let full = barrier.range.is_full_resource(t.format, t.mip_level_count, t.array_layer_count());
+                let note = format!(
+                    "  TEX {:?} {}x{}x{} mips {} {} {} -> {}{}",
+                    t.format,
+                    t.size.width,
+                    t.size.height,
+                    t.size.depth_or_array_layers,
+                    t.mip_level_count,
+                    if full { "whole" } else { "part" },
+                    passlog1253::state_name(s0),
+                    passlog1253::state_name(s1),
+                    if s0 == s1 { " (no transition)" } else { "" }
+                );
+                self.log1253.push(note);
+            }
             if s0 != s1 {
                 let mut raw = Direct3D12::D3D12_RESOURCE_BARRIER {
                     Type: Direct3D12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -623,6 +655,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
     ) where
         T: Iterator<Item = crate::BufferCopy>,
     {
+        let regions: Vec<crate::BufferCopy> = regions.collect();
+        if passlog1253::recording() {
+            let bytes: u64 = regions.iter().map(|r| r.size.get()).sum();
+            self.note1253(|| format!("  COPY buf->buf {} regions {} B", regions.len(), bytes));
+        }
         let list = self.list.as_ref().unwrap();
         for r in regions {
             unsafe {
@@ -646,6 +683,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
     ) where
         T: Iterator<Item = crate::TextureCopy>,
     {
+        let regions: Vec<crate::TextureCopy> = regions.collect();
+        for r in &regions {
+            self.note1253(|| format!("  COPY tex->tex {:?} {}x{}x{} -> {:?} (src {}x{})", src.format, r.size.width, r.size.height, r.size.depth, dst.format, src.size.width, src.size.height));
+        }
         let list = self.list.as_ref().unwrap();
 
         for r in regions {
@@ -893,6 +934,29 @@ impl crate::CommandEncoder for super::CommandEncoder {
         desc: &crate::RenderPassDescriptor<super::QuerySet, super::TextureView>,
     ) -> Result<(), crate::DeviceError> {
         unsafe { self.begin_pass(super::PassKind::Render, desc.label) };
+        if passlog1253::recording() {
+            let mut note = format!("RP {:?} {}x{}", desc.label, desc.extent.width, desc.extent.height);
+            for (i, cat) in desc.color_attachments.iter().enumerate() {
+                if let Some(cat) = cat.as_ref() {
+                    note.push_str(&format!(
+                        " | c{i} dxgi {} {}{}",
+                        cat.target.view.raw_format.0,
+                        passlog1253::ops_name(cat.ops),
+                        if cat.resolve_target.is_some() { " +resolve" } else { "" }
+                    ));
+                }
+            }
+            if let Some(ds) = desc.depth_stencil_attachment.as_ref() {
+                note.push_str(&format!(
+                    " | ds dxgi {} depth {} stencil {} {}",
+                    ds.target.view.raw_format.0,
+                    passlog1253::ops_name(ds.depth_ops),
+                    passlog1253::ops_name(ds.stencil_ops),
+                    if ds.target.usage == wgt::TextureUses::DEPTH_STENCIL_WRITE { "rw" } else { "ro" }
+                ));
+            }
+            self.log1253.push(note);
+        }
 
         // Start timestamp if any (before all other commands but after debug marker)
         if let Some(timestamp_writes) = desc.timestamp_writes.as_ref() {
@@ -1540,6 +1604,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         desc: &crate::ComputePassDescriptor<'a, super::QuerySet>,
     ) {
         unsafe { self.begin_pass(super::PassKind::Compute, desc.label) };
+        self.note1253(|| format!("CP {:?}", desc.label));
 
         if let Some(timestamp_writes) = desc.timestamp_writes.as_ref() {
             if let Some(index) = timestamp_writes.beginning_of_pass_write_index {

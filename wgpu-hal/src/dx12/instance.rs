@@ -48,8 +48,22 @@ impl crate::Instance for super::Instance {
             }
         }
 
+        if desc.backend_options.dx12.dxc_denormal_mode.is_some()
+            && matches!(
+                desc.backend_options.dx12.shader_compiler,
+                wgt::Dx12Compiler::StaticDxc
+            )
+            && !cfg!(static_dxc)
+        {
+            return Err(crate::InstanceError::new(String::from(
+                "An explicit DXC denormal mode requires DXC; static-dxc is not enabled",
+            )));
+        }
+
         // Initialize the shader compiler
-        let compiler_container = match desc.backend_options.dx12.shader_compiler.clone() {
+        let compiler_container = if desc.backend_options.dx12.experimental_arithmetic_control_out_results {
+            CompilerContainer::from_qualified_options300(&desc.backend_options.dx12)?
+        } else { match desc.backend_options.dx12.shader_compiler.clone() {
             wgt::Dx12Compiler::DynamicDxc { dxc_path } => {
                 CompilerContainer::new_dynamic_dxc(dxc_path.into()).map_err(|e| {
                     crate::InstanceError::with_source(String::from("Failed to load dynamic DXC"), e)
@@ -94,7 +108,11 @@ impl crate::Instance for super::Instance {
                     }
                 }
             }
+        }
         };
+
+        let compiler_container =
+            compiler_container.with_denormal_mode(desc.backend_options.dx12.dxc_denormal_mode)?;
 
         match compiler_container {
             CompilerContainer::DynamicDxc(..) => {

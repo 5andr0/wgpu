@@ -277,6 +277,9 @@ pub mod api {
 }
 
 mod dynamic;
+/// d2r bundles1253 (local authored patch, diagnostic only): hal call timing per thread.
+#[cfg(dx12)]
+pub mod timing1253;
 #[cfg(feature = "validation_canary")]
 mod validation_canary;
 
