@@ -2296,6 +2296,7 @@ pub(super) fn encode_render_pass(
     occlusion_query_set: Option<Arc<QuerySet>>,
     multiview_mask: Option<NonZeroU32>,
 ) -> Result<(), RenderPassError> {
+    let _t1253 = hal::timing1253::CoreSpan::new(hal::timing1253::C_RPASS); // d2r bundles1253 (diagnostic)
     let pass_scope = PassErrorScope::Pass;
 
     let device = parent_state.device;
@@ -2305,16 +2306,14 @@ pub(super) fn encode_render_pass(
     // We automatically keep extending command buffers over time, and because
     // we want to insert a command buffer _before_ what we're about to record,
     // we need to make sure to close the previous one.
-    parent_state
+    // d2r bundles1253 cut 6: on D3D12 the open list stays open (parked) for the pass's barriers.
+    let tail1253 = parent_state
         .raw_encoder
-        .close_if_open()
+        .open_pass_tail1253(base.label.as_deref())
         .map_pass_err(pass_scope)?;
-    let raw_encoder = parent_state
-        .raw_encoder
-        .open_pass(base.label.as_deref())
-        .map_pass_err(pass_scope)?;
+    let raw_encoder: &mut dyn hal::DynCommandEncoder = parent_state.raw_encoder.raw.as_mut();
 
-    let (scope, pending_discard_init_fixups, mut pending_query_resets) = {
+    let (scope, pending_discard_init_fixups, mut pending_query_resets, tail_ok1253) = {
         let mut pending_query_resets = QueryResetMap::new();
         let mut pending_discard_init_fixups = SurfacesInDiscardState::new();
 
@@ -2713,12 +2712,34 @@ pub(super) fn encode_render_pass(
 
         let pending_discard_init_fixups = state.pass.pending_discard_init_fixups;
 
-        parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
-        (trackers, pending_discard_init_fixups, pending_query_resets)
+        // d2r bundles1253 cut 6: the parked list takes the barriers only when the transit list
+        // would hold nothing else (no discarded-surface fixups, query resets or indirect validation).
+        let tail_ok1253 = tail1253
+            && pending_discard_init_fixups.is_empty()
+            && pending_query_resets.is_empty1253()
+            && device.indirect_validation.is_none();
+        if !tail_ok1253 {
+            if tail1253 {
+                parent_state.raw_encoder.close_parked1253().map_pass_err(pass_scope)?;
+            }
+            parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
+        }
+        (trackers, pending_discard_init_fixups, pending_query_resets, tail_ok1253)
     };
 
     let encoder = &mut parent_state.raw_encoder;
     let tracker = &mut parent_state.tracker;
+
+    if tail_ok1253 {
+        // d2r bundles1253 cut 6: the barriers go to the parked list; the pass list stays open.
+        let snatch_guard = parent_state.snatch_guard;
+        encoder
+            .finish_pass_tail1253(|transit| {
+                CommandEncoder::insert_barriers_from_scope(transit, tracker, &scope, snatch_guard)
+            })
+            .map_pass_err(pass_scope)?;
+        return Ok(());
+    }
 
     {
         let transit = encoder
@@ -3560,6 +3581,9 @@ fn execute_bundle(
 ) -> Result<(), RenderPassErrorInner> {
     api_log!("RenderPass::execute_bundle {}", bundle.error_ident());
 
+    // d2r bundles1253 (local authored patch, diagnostic only): execute_bundle phase timing.
+    let t1253 = hal::timing1253::begin();
+    hal::timing1253::core_add(hal::timing1253::C_N_BUNDLES, 1);
     let bundle = state.pass.base.tracker.bundles.insert_single(bundle);
 
     bundle.same_device(device)?;
@@ -3583,9 +3607,11 @@ fn execute_bundle(
         );
     }
 
+    hal::timing1253::core_end(hal::timing1253::C_B_PRE, t1253);
+    let t1253 = hal::timing1253::begin();
+    let (buffer_init1253, texture_init1253) = bundle.init_actions1253(); // d2r bundles1253 cut 3
     state.pass.base.buffer_memory_init_actions.extend(
-        bundle
-            .buffer_memory_init_actions
+        buffer_init1253
             .iter()
             .filter_map(|action| {
                 action
@@ -3595,7 +3621,10 @@ fn execute_bundle(
                     .check_action(action)
             }),
     );
-    for action in bundle.texture_memory_init_actions.iter() {
+    hal::timing1253::core_end(hal::timing1253::C_B_BUFINIT, t1253);
+    let t1253 = hal::timing1253::begin();
+    hal::timing1253::core_add(hal::timing1253::C_N_TEXINIT, texture_init1253.len() as u64);
+    for action in texture_init1253.iter() {
         state.pass.pending_discard_init_fixups.extend(
             state
                 .pass
@@ -3605,6 +3634,8 @@ fn execute_bundle(
         );
     }
 
+    hal::timing1253::core_end(hal::timing1253::C_B_TEXINIT, t1253);
+    let t1253 = hal::timing1253::begin();
     unsafe {
         bundle.execute(
             state.pass.base.raw_encoder,
@@ -3623,9 +3654,12 @@ fn execute_bundle(
         }
     })?;
 
+    hal::timing1253::core_end(hal::timing1253::C_B_EXEC, t1253);
+    let t1253 = hal::timing1253::begin();
     unsafe {
         state.pass.scope.merge_render_bundle(&bundle.used)?;
     };
+    hal::timing1253::core_end(hal::timing1253::C_B_MERGE, t1253);
     state.reset_bundle();
     Ok(())
 }

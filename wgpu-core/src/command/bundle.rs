@@ -548,6 +548,23 @@ impl RenderBundleEncoder {
             texture_memory_init_actions,
             ..
         } = state;
+        // d2r bundles1253 cut 3 (local authored patch): every SetBindGroup appends all init actions
+        // of its bind group, so a bundle of many draws holds the same (resource, range, kind) action
+        // thousands of times, and every execution checks each one against the resource's init
+        // tracker. Executing the actions of one bundle happens at one point of the pass, where a
+        // repeated identical action adds nothing to its first occurrence; the first occurrences are
+        // kept in order. `D2R_BUNDLE_INITDEDUP1253=0` keeps every action (upstream).
+        // In-run A/B (`D2R_VALIDATION_AB1253`): the full lists are kept beside the deduplicated ones.
+        let init_full1253 = (init_dedup1253::enabled() && init_dedup1253::ab_requested())
+            .then(|| (buffer_memory_init_actions.clone(), texture_memory_init_actions.clone()));
+        let (buffer_memory_init_actions, texture_memory_init_actions) = if init_dedup1253::enabled() {
+            (
+                init_dedup1253::buffers(buffer_memory_init_actions),
+                init_dedup1253::textures(texture_memory_init_actions),
+            )
+        } else {
+            (buffer_memory_init_actions, texture_memory_init_actions)
+        };
 
         let tracker_indices = device.tracker_indices.bundles.clone();
         let discard_hal_labels = device
@@ -572,10 +589,13 @@ impl RenderBundleEncoder {
             used: trackers,
             buffer_memory_init_actions,
             texture_memory_init_actions,
+            init_full1253,
             context,
             label: desc.label.to_string(),
             tracking_data: TrackingData::new(tracker_indices),
             discard_hal_labels,
+            #[cfg(all(dx12, feature = "std"))]
+            native1253: Default::default(),
         };
 
         let render_bundle = Arc::new(render_bundle);
@@ -1262,11 +1282,29 @@ pub struct RenderBundle {
     pub(crate) used: RenderBundleScope,
     pub(super) buffer_memory_init_actions: Vec<BufferInitTrackerAction>,
     pub(super) texture_memory_init_actions: Vec<TextureInitTrackerAction>,
+    /// d2r bundles1253 cut 3 in-run A/B only: the init actions before dedup.
+    init_full1253: Option<(Vec<BufferInitTrackerAction>, Vec<TextureInitTrackerAction>)>,
     pub(super) context: RenderPassContext,
     /// The `label` from the descriptor used to create the resource.
     label: String,
     pub(crate) tracking_data: TrackingData,
     discard_hal_labels: bool,
+    /// d2r bundles1253 (local authored patch): the D3D12 bundle recorded from this render bundle
+    /// on its first execution (None when it has commands a D3D12 bundle cannot hold or recording
+    /// failed; the bundle is then replayed as before).
+    #[cfg(all(dx12, feature = "std"))]
+    native1253: std::sync::OnceLock<Option<native1253::Native>>,
+}
+
+impl RenderBundle {
+    /// d2r bundles1253 cut 3: the init actions an execution checks (the full lists during the
+    /// off blocks of the in-run A/B, otherwise the deduplicated ones).
+    pub(super) fn init_actions1253(&self) -> (&[BufferInitTrackerAction], &[TextureInitTrackerAction]) {
+        match &self.init_full1253 {
+            Some((buffers, textures)) if hal::timing1253::validation_cuts_off1253() => (buffers, textures),
+            _ => (&self.buffer_memory_init_actions, &self.texture_memory_init_actions),
+        }
+    }
 }
 
 impl Drop for RenderBundle {
@@ -1302,13 +1340,55 @@ impl RenderBundle {
         indirect_draw_validation_batcher: &mut crate::indirect_validation::DrawBatcher,
         snatch_guard: &SnatchGuard,
     ) -> Result<(), ExecutionError> {
-        let mut offsets = self.base.dynamic_offsets.as_slice();
-        let mut pipeline_layout = None::<Arc<PipelineLayout>>;
         if !self.discard_hal_labels {
             if let Some(ref label) = self.base.label {
                 unsafe { raw.begin_debug_marker(label) };
             }
         }
+
+        // d2r bundles1253: one ExecuteBundle of the recorded D3D12 bundle where possible.
+        #[cfg(all(dx12, feature = "std"))]
+        let native = unsafe {
+            self.execute_native1253(
+                raw,
+                indirect_draw_validation_resources,
+                indirect_draw_validation_batcher,
+                snatch_guard,
+            )
+        };
+        #[cfg(not(all(dx12, feature = "std")))]
+        let native = None;
+        match native {
+            Some(result) => result?,
+            None => unsafe {
+                self.execute_commands(
+                    raw,
+                    indirect_draw_validation_resources,
+                    indirect_draw_validation_batcher,
+                    snatch_guard,
+                )
+            }?,
+        }
+
+        if !self.discard_hal_labels {
+            if let Some(_) = self.base.label {
+                unsafe { raw.end_debug_marker() };
+            }
+        }
+
+        Ok(())
+    }
+
+    /// The commands of [`Self::execute`] (one or more hal calls each), without the debug marker.
+    unsafe fn execute_commands(
+        &self,
+        raw: &mut dyn hal::DynCommandEncoder,
+        indirect_draw_validation_resources: &mut crate::indirect_validation::DrawResources,
+        indirect_draw_validation_batcher: &mut crate::indirect_validation::DrawBatcher,
+        snatch_guard: &SnatchGuard,
+    ) -> Result<(), ExecutionError> {
+        let mut offsets = self.base.dynamic_offsets.as_slice();
+        let mut pipeline_layout = None::<Arc<PipelineLayout>>;
 
         use ArcRenderCommand as Cmd;
         for command in self.base.commands.iter() {
@@ -1512,13 +1592,222 @@ impl RenderBundle {
             }
         }
 
-        if !self.discard_hal_labels {
-            if let Some(_) = self.base.label {
-                unsafe { raw.end_debug_marker() };
-            }
-        }
-
         Ok(())
+    }
+}
+
+/// d2r bundles1253 cut 3 (local authored patch): exact duplicate init actions of a render bundle.
+mod init_dedup1253 {
+    use alloc::vec::Vec;
+
+    use crate::{
+        init_tracker::{BufferInitTrackerAction, MemoryInitKind, TextureInitTrackerAction},
+        FastHashSet,
+    };
+
+    /// On unless `D2R_BUNDLE_INITDEDUP1253=0` (read once per process; always on without std).
+    pub(super) fn enabled() -> bool {
+        #[cfg(feature = "std")]
+        {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| std::env::var_os("D2R_BUNDLE_INITDEDUP1253").is_none_or(|v| v != "0"))
+        }
+        #[cfg(not(feature = "std"))]
+        true
+    }
+
+    /// Whether the in-run A/B of cuts 3 and 4 was requested (`D2R_VALIDATION_AB1253`).
+    pub(super) fn ab_requested() -> bool {
+        #[cfg(feature = "std")]
+        {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| std::env::var_os("D2R_VALIDATION_AB1253").is_some())
+        }
+        #[cfg(not(feature = "std"))]
+        false
+    }
+
+    fn kind(k: MemoryInitKind) -> u8 {
+        match k {
+            MemoryInitKind::ImplicitlyInitialized => 0,
+            MemoryInitKind::NeedsInitializedMemory => 1,
+        }
+    }
+
+    /// The first occurrence of every (buffer, range, kind), in order.
+    pub(super) fn buffers(actions: Vec<BufferInitTrackerAction>) -> Vec<BufferInitTrackerAction> {
+        let mut seen = FastHashSet::default();
+        actions
+            .into_iter()
+            .filter(|a| seen.insert((alloc::sync::Arc::as_ptr(&a.buffer) as usize, a.range.start, a.range.end, kind(a.kind))))
+            .collect()
+    }
+
+    /// The first occurrence of every (texture, mip range, layer range, kind), in order.
+    pub(super) fn textures(actions: Vec<TextureInitTrackerAction>) -> Vec<TextureInitTrackerAction> {
+        let mut seen = FastHashSet::default();
+        actions
+            .into_iter()
+            .filter(|a| {
+                seen.insert((
+                    alloc::sync::Arc::as_ptr(&a.texture) as usize,
+                    a.range.mip_range.start,
+                    a.range.mip_range.end,
+                    a.range.layer_range.start,
+                    a.range.layer_range.end,
+                    kind(a.kind),
+                ))
+            })
+            .collect()
+    }
+}
+
+/// d2r bundles1253 (local authored patch): D3D12 native bundles. `D2R_NATIVE_BUNDLE1253=0` turns
+/// them off (every render bundle is then replayed command by command, as upstream).
+#[cfg(all(dx12, feature = "std"))]
+mod native1253 {
+    use alloc::{sync::Arc, vec::Vec};
+
+    use super::{ArcRenderCommand as Cmd, ExecutionError, RenderBundle};
+    use crate::{
+        binding_model::BindGroup,
+        resource::{Buffer, RawResourceAccess as _},
+        snatch::SnatchGuard,
+        FastHashSet,
+    };
+
+    /// A recorded D3D12 bundle and the resources whose destruction makes it unusable.
+    pub(super) struct Native {
+        bundle: hal::dx12::NativeBundle1253,
+        groups: Vec<Arc<BindGroup>>,
+        buffers: Vec<Arc<Buffer>>,
+        /// cut 4: the snatch epoch at which every group and buffer was last found alive.
+        validated: core::sync::atomic::AtomicU64,
+    }
+
+    impl core::fmt::Debug for Native {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("Native1253")
+                .field("groups", &self.groups.len())
+                .field("buffers", &self.buffers.len())
+                .finish()
+        }
+    }
+
+    /// On unless `D2R_NATIVE_BUNDLE1253=0` (read once per process).
+    pub(super) fn enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("D2R_NATIVE_BUNDLE1253").is_none_or(|v| v != "0"))
+    }
+
+    /// cut 4: on unless `D2R_NATIVE_EPOCH1253=0` (read once per process).
+    fn epoch_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("D2R_NATIVE_EPOCH1253").is_none_or(|v| v != "0"))
+    }
+
+    /// Whether every command can live in a D3D12 bundle (state, root arguments and direct draws).
+    fn recordable(bundle: &RenderBundle) -> bool {
+        bundle.base.commands.iter().all(|command| {
+            matches!(
+                command,
+                Cmd::SetBindGroup { .. }
+                    | Cmd::SetPipeline(_)
+                    | Cmd::SetIndexBuffer { .. }
+                    | Cmd::SetVertexBuffer { .. }
+                    | Cmd::SetImmediate { .. }
+                    | Cmd::Draw { .. }
+                    | Cmd::DrawIndexed { .. }
+            )
+        })
+    }
+
+    impl RenderBundle {
+        /// Executes the D3D12 bundle recorded from this render bundle (recorded here on first use).
+        /// None: not on dx12, off, or not recordable; the caller replays the commands.
+        pub(super) unsafe fn execute_native1253(
+            &self,
+            raw: &mut dyn hal::DynCommandEncoder,
+            indirect_draw_validation_resources: &mut crate::indirect_validation::DrawResources,
+            indirect_draw_validation_batcher: &mut crate::indirect_validation::DrawBatcher,
+            snatch_guard: &SnatchGuard,
+        ) -> Option<Result<(), ExecutionError>> {
+            if !enabled() || !hal::dx12::native_allowed1253() {
+                return None;
+            }
+            let encoder = raw.as_any_mut().downcast_mut::<hal::dx12::CommandEncoder>()?;
+            let native = self.native1253.get_or_init(|| {
+                if !recordable(self) {
+                    return None;
+                }
+                let mut seen = FastHashSet::default();
+                let mut groups = Vec::new();
+                let mut buffers = Vec::new();
+                for command in self.base.commands.iter() {
+                    match command {
+                        Cmd::SetBindGroup {
+                            bind_group: Some(group),
+                            ..
+                        } => {
+                            if seen.insert(Arc::as_ptr(group) as *const ()) {
+                                groups.push(group.clone());
+                            }
+                        }
+                        Cmd::SetIndexBuffer { buffer, .. }
+                        | Cmd::SetVertexBuffer {
+                            buffer: Some(buffer),
+                            ..
+                        } => {
+                            if seen.insert(Arc::as_ptr(buffer) as *const ()) {
+                                buffers.push(buffer.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let bundle = unsafe {
+                    encoder.record_bundle1253(|encoder| {
+                        self.execute_commands(
+                            encoder,
+                            indirect_draw_validation_resources,
+                            indirect_draw_validation_batcher,
+                            snatch_guard,
+                        )
+                    })
+                }?;
+                Some(Native {
+                    bundle,
+                    groups,
+                    buffers,
+                    validated: core::sync::atomic::AtomicU64::new(u64::MAX),
+                })
+            });
+            let native = native.as_ref()?;
+            // cut 4: a resource becomes unusable only by a snatch, which needs the device's
+            // exclusive snatch lock; every exclusive acquisition advances the snatch epoch. We hold
+            // the shared lock here, so when the epoch still equals the one at the last successful
+            // check, every group and buffer is still alive and the per-resource checks are skipped.
+            let epoch = crate::snatch::epoch1253();
+            let ordering = core::sync::atomic::Ordering::Relaxed;
+            if !epoch_enabled()
+                || hal::timing1253::validation_cuts_off1253()
+                || native.validated.load(ordering) != epoch
+            {
+                for group in &native.groups {
+                    if let Err(e) = group.try_raw(snatch_guard) {
+                        return Some(Err(e.into()));
+                    }
+                }
+                for buffer in &native.buffers {
+                    if let Err(e) = buffer.try_raw(snatch_guard) {
+                        return Some(Err(e.into()));
+                    }
+                }
+                native.validated.store(epoch, ordering);
+            }
+            unsafe { encoder.execute_bundle1253(&native.bundle) };
+            Some(Ok(()))
+        }
     }
 }
 

@@ -785,6 +785,65 @@ impl InnerCommandEncoder {
         Ok(self.raw.as_mut())
     }
 
+    /// d2r bundles1253 cut 6 (local authored patch): `close_if_open` + `open_pass`, except on D3D12
+    /// with the pass tail on: the open list (an empty one is opened if none is) stays open, parked,
+    /// to take the pass's barriers, and the pass records into a new list. Returns whether a list was
+    /// parked; the pass must then end with [`Self::finish_pass_tail1253`] or
+    /// [`Self::close_parked1253`].
+    pub(crate) fn open_pass_tail1253(&mut self, label: Option<&str>) -> Result<bool, DeviceError> {
+        #[cfg(all(dx12, feature = "std"))]
+        if hal::dx12::pass_tail_enabled1253()
+            && self.raw.as_any_mut().is::<hal::dx12::CommandEncoder>()
+        {
+            self.open_if_closed()?;
+            let parked = match self.raw.as_any_mut().downcast_mut::<hal::dx12::CommandEncoder>() {
+                Some(encoder) => unsafe { encoder.park1253() },
+                None => false,
+            };
+            if parked {
+                self.is_open = false;
+                self.open_pass(label)?;
+                return Ok(true);
+            }
+        }
+        self.close_if_open()?;
+        self.open_pass(label)?;
+        Ok(false)
+    }
+
+    /// d2r bundles1253 cut 6: ends a pass begun with a parked list. `barriers` records the pass's
+    /// barriers into the parked list, which is closed and placed before the pass list; the pass list
+    /// stays open for the commands that follow.
+    pub(crate) fn finish_pass_tail1253(
+        &mut self,
+        barriers: impl FnOnce(&mut dyn hal::DynCommandEncoder),
+    ) -> Result<(), DeviceError> {
+        #[cfg(all(dx12, feature = "std"))]
+        if let Some(encoder) = self.raw.as_any_mut().downcast_mut::<hal::dx12::CommandEncoder>() {
+            unsafe { encoder.with_parked1253(|encoder| barriers(encoder)) };
+            if let Some(cmd_buf) = unsafe { encoder.close_parked1253() } {
+                let cmd_buf = cmd_buf.map_err(|e| self.device.handle_hal_error(e))?;
+                self.list.push(Box::new(cmd_buf));
+            }
+            return Ok(());
+        }
+        let _ = barriers;
+        unreachable!("d2r bundles1253: a parked list exists only on D3D12")
+    }
+
+    /// d2r bundles1253 cut 6: closes the parked list and places it after the closed lists (the pass
+    /// list, still open, follows it).
+    pub(crate) fn close_parked1253(&mut self) -> Result<(), DeviceError> {
+        #[cfg(all(dx12, feature = "std"))]
+        if let Some(encoder) = self.raw.as_any_mut().downcast_mut::<hal::dx12::CommandEncoder>() {
+            if let Some(cmd_buf) = unsafe { encoder.close_parked1253() } {
+                let cmd_buf = cmd_buf.map_err(|e| self.device.handle_hal_error(e))?;
+                self.list.push(Box::new(cmd_buf));
+            }
+        }
+        Ok(())
+    }
+
     /// Begin recording a new command buffer for a render or compute pass, with
     /// its own label.
     ///
@@ -1021,6 +1080,7 @@ impl CommandEncoder {
         snatch_guard: &SnatchGuard,
     ) {
         profiling::scope!("insert_barriers");
+        let _t1253 = hal::timing1253::CoreSpan::new(hal::timing1253::C_BARRIERS); // d2r bundles1253 (diagnostic)
 
         base.buffers.set_from_tracker(&head.buffers);
         base.textures.set_from_tracker(&head.textures);
@@ -1035,6 +1095,7 @@ impl CommandEncoder {
         snatch_guard: &SnatchGuard,
     ) {
         profiling::scope!("insert_barriers");
+        let _t1253 = hal::timing1253::CoreSpan::new(hal::timing1253::C_BARRIERS); // d2r bundles1253 (diagnostic)
 
         base.buffers.set_from_usage_scope(&head.buffers);
         base.textures.set_from_usage_scope(&head.textures);
@@ -1095,7 +1156,10 @@ impl CommandEncoder {
         cmd_buf_data: &mut CommandBufferMutable,
     ) -> Result<(), CommandEncoderError> {
         device.check_is_valid()?;
-        let snatch_guard = device.snatchable_lock.read();
+        let snatch_guard = {
+            let _l1253 = hal::timing1253::CoreSpan::new(hal::timing1253::C_LOCK); // d2r bundles1253 (diagnostic)
+            device.snatchable_lock.read()
+        };
         let mut debug_scope_depth = 0;
 
         if cmd_buf_data.encoder.api == EncodingApi::Raw {
@@ -1321,7 +1385,13 @@ impl CommandEncoder {
         self: &Arc<Self>,
         desc: &wgt::CommandBufferDescriptor<Label>,
     ) -> (Arc<CommandBuffer>, Option<CommandEncoderError>) {
-        let status = self.data.lock().finish();
+        // d2r bundles1253 (local authored patch, diagnostic only): wgpu-core phase timing.
+        let _t1253 = hal::timing1253::CoreSpan::new(hal::timing1253::C_FINISH);
+        let status = {
+            let _l1253 = hal::timing1253::CoreSpan::new(hal::timing1253::C_LOCK);
+            self.data.lock()
+        }
+        .finish();
 
         let res = match status {
             CommandEncoderStatus::Finished(mut cmd_buf_data) => {

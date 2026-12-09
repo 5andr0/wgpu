@@ -794,6 +794,9 @@ impl Device {
         &self,
         poll_type: wgt::PollType<crate::SubmissionIndex>,
     ) -> (UserClosures, Result<wgt::PollStatus, WaitIdleError>) {
+        // d2r coldsel126 (local authored patch): wait for the fence before taking the shared
+        // snatch guard (see `wait_unguarded1260`).
+        let poll_type = self.wait_unguarded1260(poll_type);
         let snatch_guard = self.snatchable_lock.read();
         let maintain_result = self.maintain(poll_type, snatch_guard);
 
@@ -804,6 +807,45 @@ impl Device {
         self.deferred_resource_destruction();
 
         maintain_result
+    }
+
+    /// d2r coldsel126 (local authored patch): do a requested fence wait without holding any lock.
+    ///
+    /// `maintain` waits while holding the shared snatch guard. A thread that blocks in
+    /// `poll(Wait)` then holds it for the whole GPU wait, and as soon as another thread queues for
+    /// the exclusive guard (a `destroy` or the deferred destruction after any poll), every other
+    /// shared acquisition waits too: the presenting thread's `CommandEncoder::finish`, submits and
+    /// resource creation stalled for the remainder of a background thread's GPU wait. Waiting here
+    /// first leaves `maintain` a fence that has already passed (its own wait returns at once) or,
+    /// on a timeout, a zero timeout so it reports the timeout without waiting again. Errors and
+    /// invalid submission indices are left to `maintain`, which reports them as before.
+    fn wait_unguarded1260(
+        &self,
+        poll_type: wgt::PollType<crate::SubmissionIndex>,
+    ) -> wgt::PollType<crate::SubmissionIndex> {
+        let wgt::PollType::Wait {
+            submission_index,
+            timeout,
+        } = poll_type
+        else {
+            return poll_type;
+        };
+        let last = self.last_successful_submission_index.load(Ordering::Acquire);
+        let target = submission_index.unwrap_or(last);
+        if target > last {
+            return poll_type;
+        }
+        match unsafe { self.raw().wait(self.fence.as_ref(), target, timeout) } {
+            Ok(true) => wgt::PollType::Wait {
+                submission_index: Some(target),
+                timeout,
+            },
+            Ok(false) => wgt::PollType::Wait {
+                submission_index: Some(target),
+                timeout: Some(core::time::Duration::ZERO),
+            },
+            Err(_) => poll_type,
+        }
     }
 
     /// Check the current status of the GPU and process any submissions that have
