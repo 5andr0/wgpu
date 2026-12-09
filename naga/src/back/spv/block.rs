@@ -1260,6 +1260,40 @@ impl BlockContext<'_> {
                         if reverse_operands { right_id } else { left_id },
                         if reverse_operands { left_id } else { right_id },
                     ));
+                    if matches!(spirv_op, spirv::Op::IAdd | spirv::Op::FAdd | spirv::Op::ISub | spirv::Op::FSub | spirv::Op::IMul | spirv::Op::FMul) {
+                        self.writer.record_arithmetic(expr_handle, spirv_op, result_type_id, id, [left, right], [left_id, right_id]);
+                    }
+                    // map-foliage865c: every emitted OpFDiv, with its actual control.
+                    if spirv_op == spirv::Op::FDiv {
+                        if let Some(report) = self.writer.correspondence.as_mut() {
+                            use crate::correspondence::*;
+                            let owner = self.writer.correspondence_owner.unwrap();
+                            report.tolerance.push(EmittedTolerance865 {
+                                producer: ExpressionRef { owner, expression: expr_handle },
+                                kind: TOLERANCE_KIND_FDIV865, type_id: result_type_id, result_id: id,
+                                arguments: alloc::vec![(ExpressionRef { owner, expression: left }, left_id),
+                                    (ExpressionRef { owner, expression: right }, right_id)],
+                                control: self.ir_function.expression_controls.get(&expr_handle).copied(),
+                            });
+                        }
+                    }
+                    // map-foliage865: every emitted float comparison, with its actual control.
+                    if matches!(spirv_op, spirv::Op::FOrdEqual | spirv::Op::FOrdNotEqual | spirv::Op::FOrdLessThan
+                        | spirv::Op::FOrdLessThanEqual | spirv::Op::FOrdGreaterThan | spirv::Op::FOrdGreaterThanEqual
+                        | spirv::Op::FUnordEqual | spirv::Op::FUnordNotEqual | spirv::Op::FUnordLessThan
+                        | spirv::Op::FUnordLessThanEqual | spirv::Op::FUnordGreaterThan | spirv::Op::FUnordGreaterThanEqual) {
+                        if let Some(report) = self.writer.correspondence.as_mut() {
+                            use crate::correspondence::*;
+                            let owner = self.writer.correspondence_owner.unwrap();
+                            report.compare.push(EmittedCompare865 {
+                                producer: ExpressionRef { owner, expression: expr_handle },
+                                opcode: spirv_op as u32, type_id: result_type_id, result_id: id,
+                                arguments: [(ExpressionRef { owner, expression: left }, left_id),
+                                    (ExpressionRef { owner, expression: right }, right_id)],
+                                control: self.ir_function.expression_controls.get(&expr_handle).copied(),
+                            });
+                        }
+                    }
                 }
                 id
             }
@@ -1425,13 +1459,10 @@ impl BlockContext<'_> {
                                     ..
                                 },
                             ..
-                        } => MathOp::Custom(Instruction::binary(
-                            spirv::Op::Dot,
-                            result_type_id,
-                            id,
-                            arg0_id,
-                            arg1_id,
-                        )),
+                        } => {
+                            self.writer.record_arithmetic(expr_handle, spirv::Op::Dot, result_type_id, id, [arg, arg1.unwrap()], [arg0_id, arg1_id]);
+                            MathOp::Custom(Instruction::binary(spirv::Op::Dot, result_type_id, id, arg0_id, arg1_id))
+                        },
                         // TODO: consider using integer dot product if VK_KHR_shader_integer_dot_product is available
                         crate::TypeInner::Vector { size, .. } => {
                             self.write_dot_product(
@@ -1924,6 +1955,47 @@ impl BlockContext<'_> {
                     }
                 };
 
+                if matches!(fun, Mf::Sin | Mf::Cos | Mf::InverseSqrt) {
+                    if let Some(report) = self.writer.correspondence.as_mut() {
+                        use crate::correspondence::*;
+                        let owner = self.writer.correspondence_owner.unwrap();
+                        report.tolerance.push(EmittedTolerance865 {
+                            producer: ExpressionRef { owner, expression: expr_handle },
+                            kind: match fun { Mf::Sin => spirv::GlslStd450Op::Sin as u32, Mf::Cos => spirv::GlslStd450Op::Cos as u32, _ => spirv::GlslStd450Op::InverseSqrt as u32 },
+                            type_id: result_type_id, result_id: id,
+                            arguments: alloc::vec![(ExpressionRef { owner, expression: arg }, arg0_id)],
+                            control: self.ir_function.expression_controls.get(&expr_handle).copied(),
+                        });
+                    }
+                }
+                if fun == Mf::Floor {
+                    if let Some(report) = self.writer.correspondence.as_mut() {
+                        use crate::correspondence::*;
+                        let owner = self.writer.correspondence_owner.unwrap();
+                        report.floor.push(EmittedFloor {
+                            producer: ExpressionRef { owner, expression: expr_handle },
+                            type_id: result_type_id, result_id: id,
+                            set_id: self.writer.gl450_ext_inst_id,
+                            instruction: spirv::GlslStd450Op::Floor as u32,
+                            arguments: [(ExpressionRef { owner, expression: arg }, arg0_id)],
+                            control: self.ir_function.expression_controls.get(&expr_handle).copied(),
+                        });
+                    }
+                }
+                if fun == Mf::Exp2 {
+                    if let Some(report) = self.writer.correspondence.as_mut() {
+                        use crate::correspondence::*;
+                        let owner = self.writer.correspondence_owner.unwrap();
+                        report.exp2.push(EmittedExp2 {
+                            producer: ExpressionRef { owner, expression: expr_handle },
+                            type_id: result_type_id, result_id: id,
+                            set_id: self.writer.gl450_ext_inst_id,
+                            instruction: spirv::GlslStd450Op::Exp2 as u32,
+                            arguments: [(ExpressionRef { owner, expression: arg }, arg0_id)],
+                            control: self.ir_function.expression_controls.get(&expr_handle).copied(),
+                        });
+                    }
+                }
                 block.body.push(match math_op {
                     MathOp::Ext(op) => Instruction::ext_inst_gl_op(
                         self.writer.gl450_ext_inst_id,
@@ -1971,7 +2043,28 @@ impl BlockContext<'_> {
                 expr,
                 kind,
                 convert,
-            } => self.write_as_expression(expr, convert, kind, block, result_type_id)?,
+            } => {
+                let id = self.write_as_expression(expr, convert, kind, block, result_type_id)?;
+                // map-foliage865d (carrier rule R3): an OpBitcast that is the direct operand or the
+                // direct consumer of a strict 849/865 producer is strict too (Exp2 excluded).
+                let strict = |c: Option<&crate::ArithmeticControl>| matches!(c, Some(crate::ArithmeticControl::FloorF32NoRefactoringV1 | crate::ArithmeticControl::LessF32NoRefactoringV1 | crate::ArithmeticControl::ToleranceF32NoRefactoringV1 | crate::ArithmeticControl::AddF32StrictV1));
+                let adjacent = strict(self.ir_function.expression_controls.get(&expr))
+                    || self.ir_function.expression_controls.iter().any(|(&p, c)| strict(Some(c)) && match self.ir_function.expressions[p] {
+                        crate::Expression::Math { arg, arg1, .. } => arg == expr_handle || arg1 == Some(expr_handle),
+                        crate::Expression::Binary { left, right, .. } => left == expr_handle || right == expr_handle,
+                        _ => false,
+                    });
+                if convert.is_none() && id != self.cached[expr] && adjacent {
+                    self.writer.require_any("strict f32 bitcast", &[spirv::Capability::FloatControls2])?;
+                    self.writer.use_extension("SPV_KHR_float_controls2");
+                    self.writer.decorate(id, spirv::Decoration::FPFastMathMode, &[0]);
+                    if let Some(report) = self.writer.correspondence.as_mut() {
+                        let owner = self.writer.correspondence_owner.unwrap();
+                        report.strict_bitcasts865.push((crate::correspondence::ExpressionRef { owner, expression: expr_handle }, id));
+                    }
+                }
+                id
+            }
             crate::Expression::ImageLoad {
                 image,
                 coordinate,
@@ -2197,6 +2290,61 @@ impl BlockContext<'_> {
             }
         };
 
+        match self.ir_function.expression_controls.get(&expr_handle) {
+            Some(crate::ArithmeticControl::NoContraction) => {
+                // map-foliage865c: recorded for the R2 carrier rule (finish_r2_865).
+                let float = self.fun_info[expr_handle].ty.inner_with(&self.ir_module.types).scalar_kind()
+                    == Some(crate::ScalarKind::Float);
+                let index = self.writer.annotations.len();
+                self.writer.r2_no_contraction865.push((index, id, float));
+                self.writer.decorate(id, spirv::Decoration::NoContraction, &[]);
+            }
+            Some(crate::ArithmeticControl::Exp2F32NoRefactoringV1) => {
+                // The caller's allowed capability set is the target environment
+                // contract. None retains the existing unrestricted writer API.
+                if self.writer.physical_layout.version < 0x10200 {
+                    return Err(Error::SpirvVersionTooLow(1, 2));
+                }
+                self.writer.require_any("scalar Exp2 permissions", &[spirv::Capability::FloatControls2])?;
+                self.writer.use_extension("SPV_KHR_float_controls2");
+                self.writer.decorate(id, spirv::Decoration::FPFastMathMode, &[0]);
+            }
+            Some(crate::ArithmeticControl::FloorF32NoRefactoringV1) => {
+                if self.writer.physical_layout.version < 0x10200 {
+                    return Err(Error::SpirvVersionTooLow(1, 2));
+                }
+                self.writer.require_any("f32 Floor permissions", &[spirv::Capability::FloatControls2])?;
+                self.writer.use_extension("SPV_KHR_float_controls2");
+                self.writer.decorate(id, spirv::Decoration::FPFastMathMode, &[0]);
+            }
+            Some(crate::ArithmeticControl::LessF32NoRefactoringV1) => {
+                // SPV_KHR_float_controls2 (requires SPIR-V 1.2) admits FPFastMathMode on
+                // every core instruction with floating-point operands, so on OpFOrdLessThan.
+                if self.writer.physical_layout.version < 0x10200 {
+                    return Err(Error::SpirvVersionTooLow(1, 2));
+                }
+                self.writer.require_any("f32 FOrdLessThan permissions", &[spirv::Capability::FloatControls2])?;
+                self.writer.use_extension("SPV_KHR_float_controls2");
+                self.writer.decorate(id, spirv::Decoration::FPFastMathMode, &[0]);
+            }
+            Some(crate::ArithmeticControl::ToleranceF32NoRefactoringV1) => {
+                if self.writer.physical_layout.version < 0x10200 {
+                    return Err(Error::SpirvVersionTooLow(1, 2));
+                }
+                self.writer.require_any("f32 tolerance-op permissions", &[spirv::Capability::FloatControls2])?;
+                self.writer.use_extension("SPV_KHR_float_controls2");
+                self.writer.decorate(id, spirv::Decoration::FPFastMathMode, &[0]);
+            }
+            Some(crate::ArithmeticControl::AddF32StrictV1) => {
+                if self.writer.physical_layout.version < 0x10200 {
+                    return Err(Error::SpirvVersionTooLow(1, 2));
+                }
+                self.writer.require_any("f32 strict add permissions", &[spirv::Capability::FloatControls2])?;
+                self.writer.use_extension("SPV_KHR_float_controls2");
+                self.writer.decorate(id, spirv::Decoration::FPFastMathMode, &[0]);
+            }
+            None => {}
+        }
         self.cached[expr_handle] = id;
         Ok(())
     }

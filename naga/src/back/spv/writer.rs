@@ -109,6 +109,11 @@ impl Writer {
             std140_compat_uniform_types: crate::FastHashMap::default(),
             fake_missing_bindings: options.fake_missing_bindings,
             binding_map: options.binding_map.clone(),
+            correspondence: None,
+            correspondence_owner: None,
+            r2_no_contraction865: Vec::new(),
+            r2_entry_ids865: Vec::new(),
+            r2_last865: None,
             saved_cached: CachedExpressions::default(),
             gl450_ext_inst_id,
             temp_list: Vec::new(),
@@ -169,6 +174,11 @@ impl Writer {
         // Every field of the old writer that is not determined by the `Options`
         // passed to `Writer::new` should be reset somehow.
         let fresh = Writer {
+            correspondence: self.correspondence.take(),
+            correspondence_owner: None,
+            r2_no_contraction865: Vec::new(),
+            r2_entry_ids865: Vec::new(),
+            r2_last865: None,
             // Copied from the old Writer:
             flags: self.flags,
             bounds_check_policies: self.bounds_check_policies,
@@ -1262,9 +1272,11 @@ impl Writer {
         ir_function: &crate::Function,
         info: &FunctionInfo,
         ir_module: &crate::Module,
+        owner: crate::correspondence::Owner,
         mut interface: Option<FunctionInterface>,
         debug_info: &Option<DebugInfoInner>,
     ) -> Result<Word, Error> {
+        self.correspondence_owner = Some(owner);
         self.write_wrapped_functions(ir_function, info, ir_module)?;
 
         log::trace!("Generating code for {:?}", ir_function.name);
@@ -1757,6 +1769,15 @@ impl Writer {
         let BlockContext {
             cached, temp_list, ..
         } = context;
+        if let Some(report) = self.correspondence.as_mut() {
+            for (source, disposition) in &mut report.values {
+                if source.owner == owner {
+                    let id = cached.ids[source.expression];
+                    *disposition = if id == 0 { crate::correspondence::EmittedValue::NoValueId }
+                        else { crate::correspondence::EmittedValue::Value(id) };
+                }
+            }
+        }
         self.saved_cached = cached;
         self.temp_list = temp_list;
 
@@ -1794,6 +1815,7 @@ impl Writer {
     fn write_entry_point(
         &mut self,
         entry_point: &crate::EntryPoint,
+        owner: crate::correspondence::Owner,
         info: &FunctionInfo,
         ir_module: &crate::Module,
         debug_info: &Option<DebugInfoInner>,
@@ -1804,6 +1826,7 @@ impl Writer {
             &entry_point.function,
             info,
             ir_module,
+            owner,
             Some(FunctionInterface {
                 varying_ids: &mut interface_ids,
                 stage: entry_point.stage,
@@ -3829,7 +3852,7 @@ impl Writer {
                     continue;
                 }
             }
-            let id = self.write_function(ir_function, info, ir_module, None, &debug_info_inner)?;
+            let id = self.write_function(ir_function, info, ir_module, crate::correspondence::Owner::Function(handle), None, &debug_info_inner)?;
             self.lookup_function.insert(handle, id);
         }
 
@@ -3840,10 +3863,14 @@ impl Writer {
             }
             let info = mod_info.get_entry_point(index);
             let ep_instruction =
-                self.write_entry_point(ir_ep, info, ir_module, &debug_info_inner)?;
+                self.write_entry_point(ir_ep, crate::correspondence::Owner::EntryPoint(index), info, ir_module, &debug_info_inner)?;
+            if let Some(&id) = ep_instruction.operands.get(1) {
+                self.r2_entry_ids865.push(id);
+            }
             ep_instruction.to_words(&mut self.logical_layout.entry_points);
         }
 
+        self.finish_r2_865()?;
         for capability in self.capabilities_used.iter() {
             Instruction::capability(*capability).to_words(&mut self.logical_layout.capabilities);
         }
@@ -3976,4 +4003,75 @@ fn test_write_physical_layout() {
     assert_eq!(writer.physical_layout.bound, 0);
     writer.write_physical_layout();
     assert_eq!(writer.physical_layout.bound, 3);
+}
+
+
+impl Writer {
+    /// map-foliage865c: R2 carrier rule (CARRIER_RULE870) for a module that declares FloatControls2.
+    pub(super) fn finish_r2_865(&mut self) -> Result<(), Error> {
+        self.r2_last865 = None;
+        if !self.capabilities_used.contains(&spirv::Capability::FloatControls2) {
+            return Ok(());
+        }
+        let mut targets = self.r2_no_contraction865.clone();
+        targets.sort_by_key(|t| t.0);
+        let (mut fp, mut dropped) = (Vec::new(), Vec::new());
+        for &(index, id, float) in &targets {
+            if float {
+                self.annotations[index] = Instruction::decorate(id, spirv::Decoration::FPFastMathMode, &[0x7]);
+                fp.push(id);
+            } else {
+                dropped.push(id);
+            }
+        }
+        for &(index, _, float) in targets.iter().rev() {
+            if !float {
+                self.annotations.remove(index);
+            }
+        }
+        let f32_id = self.get_f32_type_id();
+        let u32_id = self.get_u32_type_id();
+        let constant = self.id_gen.next();
+        let declarations = &mut self.logical_layout.declarations;
+        let (mut at, mut after_constants, mut after_u32) = (0usize, 0usize, 0usize);
+        while at < declarations.len() {
+            let count = (declarations[at] >> 16) as usize;
+            let op = declarations[at] & 0xffff;
+            if count == 0 {
+                return Err(Error::Validation("R2 declaration scan"));
+            }
+            if matches!(op, 41 | 42 | 43 | 44 | 46) {
+                after_constants = at + count;
+            }
+            if op == 21 && declarations.get(at + 1) == Some(&u32_id) {
+                after_u32 = at + count;
+            }
+            at += count;
+        }
+        let position = after_constants.max(after_u32);
+        declarations.splice(position..position, [(4 << 16) | 43, u32_id, constant, 0x7000F]);
+        for &entry in &self.r2_entry_ids865 {
+            self.logical_layout
+                .execution_modes
+                .extend([(5 << 16) | 331, entry, spirv::ExecutionMode::FPFastMathDefault as u32, f32_id, constant]);
+        }
+        let report = crate::correspondence::R2Emission865 {
+            fp_fast_math_0x7: fp,
+            dropped_integer_no_contraction: dropped,
+            entry_ids: self.r2_entry_ids865.clone(),
+            f32_type_id: f32_id,
+            u32_type_id: u32_id,
+            default_constant_id: constant,
+        };
+        if let Some(r) = self.correspondence.as_mut() {
+            r.r2_865 = Some(report.clone());
+        }
+        self.r2_last865 = Some(report);
+        Ok(())
+    }
+
+    /// The R2 rewrite of the last written module, if it declared FloatControls2.
+    pub fn r2_emission865(&self) -> Option<&crate::correspondence::R2Emission865> {
+        self.r2_last865.as_ref()
+    }
 }

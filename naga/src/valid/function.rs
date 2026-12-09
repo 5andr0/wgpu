@@ -90,6 +90,8 @@ pub enum LocalVariableError {
 #[derive(Clone, Debug, thiserror::Error)]
 #[cfg_attr(test, derive(PartialEq))]
 pub enum FunctionError {
+    #[error("Unsupported arithmetic control on expression {0:?}")]
+    InvalidArithmeticControl(Handle<crate::Expression>),
     #[error("Expression {handle:?} is invalid")]
     Expression {
         handle: Handle<crate::Expression>,
@@ -1825,9 +1827,103 @@ impl super::Validator {
         mod_info: &ModuleInfo,
         entry_point: bool,
     ) -> Result<FunctionInfo, WithSpan<FunctionError>> {
+        for (&handle, &control) in &fun.expression_controls {
+            let valid = match control {
+                crate::ArithmeticControl::Exp2F32NoRefactoringV1 => matches!(fun.expressions.try_get(handle), Ok(crate::Expression::Math { fun: crate::MathFunction::Exp2, arg1: None, arg2: None, arg3: None, .. })),
+                crate::ArithmeticControl::FloorF32NoRefactoringV1 => matches!(fun.expressions.try_get(handle), Ok(crate::Expression::Math { fun: crate::MathFunction::Floor, arg1: None, arg2: None, arg3: None, .. })),
+                crate::ArithmeticControl::LessF32NoRefactoringV1 => matches!(fun.expressions.try_get(handle), Ok(crate::Expression::Binary { op: crate::BinaryOperator::Less, .. })),
+                crate::ArithmeticControl::AddF32StrictV1 => matches!(fun.expressions.try_get(handle), Ok(crate::Expression::Binary { op: crate::BinaryOperator::Add, .. })),
+                crate::ArithmeticControl::ToleranceF32NoRefactoringV1 => matches!(fun.expressions.try_get(handle),
+                    Ok(crate::Expression::Math { fun: crate::MathFunction::Sin | crate::MathFunction::Cos | crate::MathFunction::InverseSqrt, arg1: None, arg2: None, arg3: None, .. })
+                    | Ok(crate::Expression::Binary { op: crate::BinaryOperator::Divide, .. })),
+                crate::ArithmeticControl::NoContraction => matches!(
+                fun.expressions.try_get(handle),
+                Ok(crate::Expression::Binary {
+                    op: crate::BinaryOperator::Add
+                        | crate::BinaryOperator::Subtract
+                        | crate::BinaryOperator::Multiply,
+                    ..
+                }) | Ok(crate::Expression::Math {
+                    fun: crate::MathFunction::Dot,
+                    ..
+                })
+            )};
+            if !valid {
+                return Err(FunctionError::InvalidArithmeticControl(handle).with_span());
+            }
+        }
         let mut info = mod_info.process_function(fun, module, self.flags, self.capabilities)?;
+        for &handle in fun.expression_controls.keys() {
+            let valid = match fun.expressions[handle] {
+                crate::Expression::Math { fun: crate::MathFunction::Exp2, arg, .. } =>
+                    *info[arg].ty.inner_with(&module.types) == crate::TypeInner::Scalar(crate::Scalar::F32)
+                    && *info[handle].ty.inner_with(&module.types) == crate::TypeInner::Scalar(crate::Scalar::F32),
+                crate::Expression::Math { fun: crate::MathFunction::Floor, arg, .. } => {
+                    let argument = info[arg].ty.inner_with(&module.types);
+                    matches!(
+                        *argument,
+                        crate::TypeInner::Scalar(crate::Scalar::F32)
+                            | crate::TypeInner::Vector { scalar: crate::Scalar::F32, .. }
+                    ) && argument == info[handle].ty.inner_with(&module.types)
+                }
+                crate::Expression::Math { fun: crate::MathFunction::Sin | crate::MathFunction::Cos | crate::MathFunction::InverseSqrt, arg, .. } => {
+                    let argument = info[arg].ty.inner_with(&module.types);
+                    matches!(*argument, crate::TypeInner::Scalar(crate::Scalar::F32) | crate::TypeInner::Vector { scalar: crate::Scalar::F32, .. })
+                        && argument == info[handle].ty.inner_with(&module.types)
+                }
+                crate::Expression::Binary { op: crate::BinaryOperator::Add, left, right }
+                    if fun.expression_controls[&handle] == crate::ArithmeticControl::AddF32StrictV1 =>
+                {
+                    let l = info[left].ty.inner_with(&module.types);
+                    matches!(*l, crate::TypeInner::Scalar(crate::Scalar::F32) | crate::TypeInner::Vector { scalar: crate::Scalar::F32, .. })
+                        && l == info[right].ty.inner_with(&module.types)
+                }
+                crate::Expression::Binary { op: crate::BinaryOperator::Divide, left, right } => {
+                    let l = info[left].ty.inner_with(&module.types);
+                    matches!(*l, crate::TypeInner::Scalar(crate::Scalar::F32) | crate::TypeInner::Vector { scalar: crate::Scalar::F32, .. })
+                        && l == info[right].ty.inner_with(&module.types)
+                }
+                crate::Expression::Binary { op: crate::BinaryOperator::Less, left, right } => {
+                    // Only LessF32NoRefactoringV1 is valid on Less (checked above).
+                    let l = info[left].ty.inner_with(&module.types);
+                    let result = info[handle].ty.inner_with(&module.types);
+                    l == info[right].ty.inner_with(&module.types)
+                        && match (l, result) {
+                            (crate::TypeInner::Scalar(crate::Scalar::F32), crate::TypeInner::Scalar(crate::Scalar::BOOL)) => true,
+                            (crate::TypeInner::Vector { size, scalar: crate::Scalar::F32 },
+                             crate::TypeInner::Vector { size: s, scalar: crate::Scalar::BOOL }) => size == s,
+                            _ => false,
+                        }
+                }
+                crate::Expression::Binary { left, right, .. } => {
+                    matches!(
+                        info[left].ty.inner_with(&module.types),
+                        crate::TypeInner::Scalar(_) | crate::TypeInner::Vector { .. }
+                    ) && info[left].ty.inner_with(&module.types)
+                        == info[right].ty.inner_with(&module.types)
+                }
+                crate::Expression::Math {
+                    fun: crate::MathFunction::Dot,
+                    arg,
+                    ..
+                } => matches!(
+                    info[arg].ty.inner_with(&module.types),
+                    crate::TypeInner::Vector {
+                        scalar: crate::Scalar {
+                            kind: crate::ScalarKind::Float,
+                            ..
+                        },
+                        ..
+                    }
+                ),
+                _ => false,
+            };
+            if !valid {
+                return Err(FunctionError::InvalidArithmeticControl(handle).with_span());
+            }
+        }
 
-        let local_expr_kind = crate::proc::ExpressionKindTracker::from_arena(&fun.expressions);
+        let local_expr_kind = crate::proc::ExpressionKindTracker::from_function(fun);
 
         for (var_handle, var) in fun.local_variables.iter() {
             self.validate_local_var(var, module.to_ctx(), &info, &local_expr_kind)

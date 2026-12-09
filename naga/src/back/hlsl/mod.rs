@@ -143,6 +143,7 @@ it works for our purposes.
 [8bb]: https://gpuweb.github.io/gpuweb/wgsl/#alignment-and-size
 */
 
+mod arithmetic_control;
 mod conv;
 mod help;
 mod keywords;
@@ -477,6 +478,16 @@ pub struct Options {
     /// The hlsl shader model to be used
     pub shader_model: ShaderModel,
 
+    /// Experimental private-development capability for same-type scalar
+    /// inout operand-array arithmetic helpers. Defaults to false: reachable controls
+    /// are rejected when the downstream compiler is unknown.
+    ///
+    /// Setting this is the caller's assertion that the actual compiler,
+    /// validator, profile, types, flags and denormal policy are qualified.
+    /// This does not detect a compiler or imply any released DXC minimum.
+    /// Include this option and the actual compiler identity in cache keys.
+    pub experimental_arithmetic_control_out_results: bool,
+
     /// HLSL binding information for each Naga global variable.
     ///
     /// This maps Naga [`GlobalVariable`]'s [`ResourceBinding`]s to a
@@ -568,6 +579,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             shader_model: ShaderModel::V5_1,
+            experimental_arithmetic_control_out_results: false,
             binding_map: BindingMap::default(),
             fake_missing_bindings: true,
             special_constants_binding: None,
@@ -658,6 +670,8 @@ pub struct PipelineOptions {
 
 #[derive(Error, Debug)]
 pub enum Error {
+    #[error("This backend cannot preserve arithmetic controls")]
+    UnsupportedArithmeticControls,
     #[error(transparent)]
     IoError(#[from] FmtError),
     #[error("A scalar with an unsupported width was requested: {0:?}")]
@@ -779,6 +793,16 @@ pub struct Writer<'a, W> {
     /// [`AccessIndex`]: crate::Expression::AccessIndex
     temp_access_chain: Vec<storage::SubAccess>,
     need_bake_expressions: back::NeedBakeExpressions,
+    hoisted_loop_expressions: crate::FastHashMap<Handle<crate::Expression>, String>,
+    arithmetic_control_helpers:
+        crate::FastHashMap<(back::FunctionType, Handle<crate::Expression>), String>,
+    /// See [`Writer::set_experimental_arithmetic_control_inline_isolated`].
+    arithmetic_control_inline_isolated: bool,
+    /// Refusing analysis rules of the last `write`, one per refused function.
+    arithmetic_control_inline_refusals: Vec<u32>,
+    /// grass1129: functions whose `[noinline]` helpers take their operands by
+    /// value and return the result (see `write_arithmetic_control_helpers`).
+    arithmetic_control_by_value: crate::FastHashSet<back::FunctionType>,
 
     function_task_payload_var:
         crate::FastHashMap<Handle<crate::Function>, Handle<crate::GlobalVariable>>,

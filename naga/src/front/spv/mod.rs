@@ -52,6 +52,7 @@ use convert::*;
 use function::*;
 
 pub const SUPPORTED_CAPABILITIES: &[spirv::Capability] = &[
+    spirv::Capability::FloatControls2,
     spirv::Capability::Shader,
     spirv::Capability::VulkanMemoryModel,
     spirv::Capability::ClipDistance,
@@ -90,6 +91,7 @@ pub const SUPPORTED_CAPABILITIES: &[spirv::Capability] = &[
     spirv::Capability::StorageBufferArrayDynamicIndexing,
 ];
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
+    "SPV_KHR_float_controls2",
     "SPV_KHR_storage_buffer_storage_class",
     "SPV_KHR_vulkan_memory_model",
     "SPV_KHR_multiview",
@@ -239,6 +241,9 @@ struct Decoration {
     matrix_stride: Option<NonZeroU32>,
     matrix_major: Option<Majority>,
     invariant: bool,
+    no_contraction: bool,
+    exp2_control: bool,
+    r2_contraction865: bool,
     interpolation: Option<crate::Interpolation>,
     sampling: Option<crate::Sampling>,
     flags: DecorationFlags,
@@ -595,6 +600,8 @@ struct BlockContext<'function> {
     function_id: spirv::Word,
     /// Expression arena of the function currently being processed
     expressions: &'function mut Arena<crate::Expression>,
+    expression_controls:
+        &'function mut FastIndexMap<Handle<crate::Expression>, crate::ArithmeticControl>,
     /// Local variables arena of the function currently being processed
     local_arena: &'function mut Arena<crate::LocalVariable>,
     /// Arguments of the function currently being processed
@@ -610,6 +617,26 @@ enum SignAnchor {
 
 #[expect(missing_debug_implementations, reason = "would be way too verbose?")]
 pub struct Frontend<I> {
+    sample_imports648: Vec<PendingSample648>,
+    sample_selections648: Vec<PendingSampleSelection648>,
+    correspondence: Option<Vec<PendingArithmetic>>,
+    correspondence_function: u32,
+    flow_imports: Vec<PendingFlow>,
+    flow_adapted_functions: Vec<u32>,
+    pending_exp2: FastHashSet<u32>,
+    exp2_imports: Vec<PendingExp2>,
+    floor_imports: Vec<PendingExp2>,
+    compare_imports865: Vec<PendingCompare865>,
+    last_binary865: Option<(u32, u32, Handle<crate::Expression>, [u32; 2])>,
+    r2_default865: Vec<(u32, u32, u32)>,
+    r2_const_seen865: Vec<u32>,
+    r2_fp_ids865: Vec<u32>,
+    tolerance_imports865: Vec<PendingTolerance865>,
+    /// 865d (R3): every OpBitcast (function id, result id, expression, decorated strict).
+    bitcasts865: Vec<(u32, u32, Handle<crate::Expression>, bool)>,
+    input_version: u32,
+    float_controls2_cap: bool,
+    float_controls2_ext: bool,
     data: I,
     data_offset: usize,
     state: ModuleState,
@@ -657,6 +684,7 @@ pub struct Frontend<I> {
         core::hash::BuildHasherDefault<rustc_hash::FxHasher>,
     >,
     options: Options,
+    pending_no_contraction: FastHashSet<spirv::Word>,
 
     /// Maps for a switch from a case target to the respective body and associated literals that
     /// use that target block id.
@@ -678,6 +706,14 @@ pub struct Frontend<I> {
 impl<I: Iterator<Item = u32>> Frontend<I> {
     pub fn new(data: I, options: &Options) -> Self {
         Frontend {
+            sample_imports648: Vec::new(),
+            sample_selections648: Vec::new(),
+            correspondence: None,
+            correspondence_function: 0,
+            flow_imports: Vec::new(),
+            flow_adapted_functions: Vec::new(),
+            pending_exp2: FastHashSet::default(), exp2_imports: Vec::new(), floor_imports: Vec::new(), compare_imports865: Vec::new(), last_binary865: None, r2_default865: Vec::new(), r2_const_seen865: Vec::new(), r2_fp_ids865: Vec::new(), tolerance_imports865: Vec::new(), bitcasts865: Vec::new(),
+            input_version: 0, float_controls2_cap: false, float_controls2_ext: false,
             data,
             data_offset: 0,
             state: ModuleState::Empty,
@@ -686,6 +722,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
             ext_glsl_id: None,
             ext_non_semantic_id: None,
             future_decor: FastHashMap::default(),
+            pending_no_contraction: FastHashSet::default(),
             future_member_decor: FastHashMap::default(),
             handle_sampling: FastHashMap::default(),
             lookup_member: FastHashMap::default(),
@@ -802,6 +839,23 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
             spirv::Decoration::MatrixStride => {
                 inst.expect(base_words + 2)?;
                 dec.matrix_stride = NonZeroU32::new(self.next()?);
+            }
+            spirv::Decoration::FPFastMathMode => {
+                inst.expect(base_words + 2)?;
+                let flags = self.next()?;
+                // 865c: 0 is a strict control; 0x7 is the R2 form of NoContraction.
+                if dec.exp2_control || dec.r2_contraction865 {
+                    return Err(Error::UnsupportedExp2Control(0));
+                }
+                match flags {
+                    0 => dec.exp2_control = true,
+                    0x7 => dec.r2_contraction865 = true,
+                    _ => return Err(Error::UnsupportedExp2Control(0)),
+                }
+            }
+            spirv::Decoration::NoContraction => {
+                inst.expect(base_words + 1)?;
+                dec.no_contraction = true;
             }
             spirv::Decoration::Invariant => {
                 dec.invariant = true;
@@ -1023,6 +1077,33 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         Ok(())
     }
 
+    fn register_arithmetic_control(
+        &mut self,
+        ctx: &mut BlockContext,
+        id: spirv::Word,
+        handle: Handle<crate::Expression>,
+    ) -> Result<(), Error> {
+        if self.pending_no_contraction.remove(&id) {
+            if !matches!(
+                ctx.expressions[handle],
+                crate::Expression::Binary {
+                    op: crate::BinaryOperator::Add
+                        | crate::BinaryOperator::Subtract
+                        | crate::BinaryOperator::Multiply,
+                    ..
+                } | crate::Expression::Math {
+                    fun: crate::MathFunction::Dot,
+                    ..
+                }
+            ) {
+                return Err(Error::UnsupportedNoContraction(id));
+            }
+            ctx.expression_controls
+                .insert(handle, crate::ArithmeticControl::NoContraction);
+        }
+        Ok(())
+    }
+
     fn parse_expr_binary_op(
         &mut self,
         ctx: &mut BlockContext,
@@ -1044,10 +1125,50 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         let right = self.get_expr_handle(p2_id, p2_lexp, ctx, emitter, block, body_idx);
 
         let expr = crate::Expression::Binary { op, left, right };
+        let handle = ctx.expressions.append(expr, self.span_from_with_op(start));
+        self.last_binary865 = Some((result_id, result_type_id, handle, [p1_id, p2_id]));
+        // 865c: FPFastMathMode None on OpFDiv over one f32 scalar/vector type is the tolerance control.
+        // 865d (R4): FPFastMathMode None on OpFAdd over one f32 type is the strict add control.
+        if op == crate::BinaryOperator::Add && self.pending_exp2.remove(&result_id) {
+            let inner = |id| self.lookup_type.get(&id).map(|t| ctx.module.types[t.handle].inner.clone());
+            let ok = matches!(inner(result_type_id), Some(crate::TypeInner::Scalar(crate::Scalar::F32))
+                | Some(crate::TypeInner::Vector { scalar: crate::Scalar::F32, .. }))
+                && inner(self.lookup_expression.lookup(p1_id)?.type_id) == inner(result_type_id)
+                && inner(self.lookup_expression.lookup(p2_id)?.type_id) == inner(result_type_id);
+            if !ok {
+                return Err(Error::UnsupportedExp2Control(result_id));
+            }
+            ctx.expression_controls.insert(handle, crate::ArithmeticControl::AddF32StrictV1);
+        }
+        if op == crate::BinaryOperator::Divide {
+            let inner = |id| self.lookup_type.get(&id).map(|t| ctx.module.types[t.handle].inner.clone());
+            let f32_value = matches!(inner(result_type_id), Some(crate::TypeInner::Scalar(crate::Scalar::F32))
+                | Some(crate::TypeInner::Vector { scalar: crate::Scalar::F32, .. }))
+                && inner(self.lookup_expression.lookup(p1_id)?.type_id) == inner(result_type_id)
+                && inner(self.lookup_expression.lookup(p2_id)?.type_id) == inner(result_type_id);
+            if self.pending_exp2.remove(&result_id) {
+                if !f32_value {
+                    return Err(Error::UnsupportedExp2Control(result_id));
+                }
+                ctx.expression_controls.insert(handle, crate::ArithmeticControl::ToleranceF32NoRefactoringV1);
+            }
+            if f32_value && self.correspondence.is_some() {
+                self.tolerance_imports865.push(PendingTolerance865 {
+                    function_id: self.correspondence_function, result_id, type_id: result_type_id,
+                    kind: crate::correspondence::TOLERANCE_KIND_FDIV865, producer: handle, expected: ctx.expressions[handle].clone(),
+                    arguments: alloc::vec![(p1_id, left), (p2_id, right)],
+                    direct: self.lookup_expression.get(&p1_id).map(|v| v.handle) == Some(left)
+                        && self.lookup_expression.get(&p2_id).map(|v| v.handle) == Some(right),
+                    control: ctx.expression_controls.get(&handle).copied(),
+                });
+            }
+        }
+        self.register_arithmetic_control(ctx, result_id, handle)?;
+        self.record_import(ctx, result_id, result_type_id, handle, [p1_id, p2_id]);
         self.lookup_expression.insert(
             result_id,
             LookupExpression {
-                handle: ctx.expressions.append(expr, self.span_from_with_op(start)),
+                handle,
                 type_id: result_type_id,
                 block_id,
             },
@@ -1175,10 +1296,13 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
             },
         };
 
+        let handle = ctx.expressions.append(expr, span);
+        self.register_arithmetic_control(ctx, result_id, handle)?;
+        self.record_import(ctx, result_id, result_type_id, handle, [p1_id, p2_id]);
         self.lookup_expression.insert(
             result_id,
             LookupExpression {
-                handle: ctx.expressions.append(expr, span),
+                handle,
                 type_id: result_type_id,
                 block_id,
             },
@@ -1708,12 +1832,24 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         Ok(())
     }
 
-    pub fn parse(mut self) -> Result<crate::Module, Error> {
+    pub fn parse(self) -> Result<crate::Module, Error> {
+        self.parse_impl().map(|(module, _)| module)
+    }
+
+    /// Report direct arithmetic correspondence after all frontend postprocessing.
+    /// See [`crate::correspondence::ImportReport`] for unsupported boundaries.
+    pub fn parse_with_report(mut self) -> Result<(crate::Module, crate::correspondence::ImportReport), Error> {
+        self.correspondence = Some(Vec::new());
+        self.parse_impl().map(|(module, report)| (module, report.unwrap()))
+    }
+
+    fn parse_impl(mut self) -> Result<(crate::Module, Option<crate::correspondence::ImportReport>), Error> {
         let mut module = {
             if self.next()? != spirv::MAGIC_NUMBER {
                 return Err(Error::InvalidHeader);
             }
             let version_raw = self.next()?;
+            self.input_version = version_raw;
             let generator = self.next()?;
             let _bound = self.next()?;
             let _schema = self.next()?;
@@ -1743,6 +1879,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                 Op::MemoryModel => self.parse_memory_model(inst),
                 Op::EntryPoint => self.parse_entry_point(inst),
                 Op::ExecutionMode => self.parse_execution_mode(inst),
+                Op::ExecutionModeId => self.parse_execution_mode_id865(inst),
                 Op::String => self.parse_string(inst),
                 Op::Source => self.parse_source(inst),
                 Op::SourceExtension => self.parse_source_extension(inst),
@@ -1860,7 +1997,129 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
             self.future_member_decor.clear();
         }
 
-        Ok(module)
+        if let Some(&id) = self.pending_no_contraction.iter().next() {
+            return Err(Error::UnsupportedNoContraction(id));
+        }
+        // 865c: every R2 default is f32 / u32 0x7000F, covers every entry, and FC2 is declared.
+        if !self.r2_default865.is_empty() {
+            let ok = self.r2_default865.len() == module.entry_points.len()
+                && self.float_controls2_cap && self.float_controls2_ext && self.input_version >= 0x10200
+                && self.r2_default865.iter().all(|&(_, ty, c)| {
+                    self.r2_const_seen865.contains(&c)
+                        && self.lookup_type.get(&ty).is_some_and(|t| module.types[t.handle].inner == crate::TypeInner::Scalar(crate::Scalar::F32))
+                });
+            if !ok {
+                return Err(Error::UnsupportedExecutionMode(spirv::ExecutionMode::FPFastMathDefault as u32));
+            }
+        }
+        // 865d (R3): the strict bitcasts are exactly the bitcasts adjacent to a strict 849/865 producer.
+        let mut strict_bitcasts865 = Vec::new();
+        for &(function_id, result_id, handle, decorated) in &self.bitcasts865 {
+            let Some(lf) = self.lookup_function.get(&function_id) else { continue };
+            let fun = &module.functions[lf.handle];
+            let crate::Expression::As { expr: operand, convert: None, .. } = fun.expressions[handle] else { continue };
+            let strict = |c: Option<&crate::ArithmeticControl>| matches!(c, Some(crate::ArithmeticControl::FloorF32NoRefactoringV1 | crate::ArithmeticControl::LessF32NoRefactoringV1 | crate::ArithmeticControl::ToleranceF32NoRefactoringV1 | crate::ArithmeticControl::AddF32StrictV1));
+            let adjacent = strict(fun.expression_controls.get(&operand))
+                || fun.expression_controls.iter().any(|(&p, c)| strict(Some(c)) && match fun.expressions[p] {
+                    crate::Expression::Math { arg, arg1, .. } => arg == handle || arg1 == Some(handle),
+                    crate::Expression::Binary { left, right, .. } => left == handle || right == handle,
+                    _ => false,
+                });
+            if adjacent != decorated {
+                return Err(Error::UnsupportedExp2Control(result_id));
+            }
+            if decorated {
+                strict_bitcasts865.push((result_id, crate::correspondence::ExpressionRef {
+                    owner: crate::correspondence::Owner::Function(lf.handle), expression: handle }));
+            }
+        }
+        let r2_865 = (!self.r2_default865.is_empty()).then(|| crate::correspondence::R2Import865 {
+            defaults: self.r2_default865.clone(),
+            fp_fast_math_0x7: self.r2_fp_ids865.clone(),
+        });
+        if let Some(&id) = self.pending_exp2.iter().next() { return Err(Error::UnsupportedExp2Control(id)); }
+        let samples648=self.finish_samples648(&module);
+        let report = self.correspondence.take().map(|pending| {
+            use crate::correspondence::*;
+            let arithmetic = pending.into_iter().map(|p| {
+                let owner = Owner::Function(self.lookup_function[&p.function_id].handle);
+                let fun = &module.functions[self.lookup_function[&p.function_id].handle];
+                let unchanged = fun.expressions[p.producer] == p.expected;
+                if p.direct && unchanged {
+                    ImportedArithmetic::Direct { function_id: p.function_id, result_id: p.result_id, type_id: p.type_id,
+                        producer: ExpressionRef { owner, expression: p.producer },
+                        arguments: [(p.ids[0], ExpressionRef { owner, expression: p.arguments[0] }),
+                            (p.ids[1], ExpressionRef { owner, expression: p.arguments[1] })] }
+                } else { ImportedArithmetic::Unsupported { function_id: p.function_id, result_id: p.result_id } }
+            }).collect();
+            let tolerance = self.tolerance_imports865.iter().map(|p| {
+                let owner = Owner::Function(self.lookup_function[&p.function_id].handle);
+                let fun = &module.functions[self.lookup_function[&p.function_id].handle];
+                if p.direct && fun.expressions[p.producer] == p.expected
+                    && fun.expression_controls.get(&p.producer).copied() == p.control {
+                    ImportedTolerance865::Direct { function_id: p.function_id, result_id: p.result_id,
+                        type_id: p.type_id, kind: p.kind, producer: ExpressionRef { owner, expression: p.producer },
+                        arguments: p.arguments.iter().map(|(id, h)| (*id, ExpressionRef { owner, expression: *h })).collect(),
+                        control: p.control }
+                } else { ImportedTolerance865::Unsupported { function_id: p.function_id, result_id: p.result_id } }
+            }).collect();
+            let compare = self.compare_imports865.iter().map(|p| {
+                let owner = Owner::Function(self.lookup_function[&p.function_id].handle);
+                let fun = &module.functions[self.lookup_function[&p.function_id].handle];
+                if p.direct && fun.expressions[p.producer] == p.expected
+                    && fun.expression_controls.get(&p.producer).copied() == p.control {
+                    ImportedCompare865::Direct { function_id: p.function_id, result_id: p.result_id,
+                        type_id: p.type_id, opcode: p.opcode,
+                        producer: ExpressionRef { owner, expression: p.producer },
+                        arguments: [(p.ids[0], ExpressionRef { owner, expression: p.arguments[0] }),
+                            (p.ids[1], ExpressionRef { owner, expression: p.arguments[1] })], control: p.control }
+                } else { ImportedCompare865::Unsupported { function_id: p.function_id, result_id: p.result_id } }
+            }).collect();
+            let floor = self.floor_imports.iter().map(|p| {
+                let owner = Owner::Function(self.lookup_function[&p.function_id].handle);
+                let fun = &module.functions[self.lookup_function[&p.function_id].handle];
+                if p.direct && fun.expressions[p.producer] == p.expected
+                    && fun.expression_controls.get(&p.producer).copied() == p.control {
+                    ImportedFloor::Direct { function_id: p.function_id, result_id: p.result_id,
+                        type_id: p.type_id, set_id: p.set_id, instruction: p.instruction,
+                        producer: ExpressionRef { owner, expression: p.producer },
+                        arguments: [(p.input_id, ExpressionRef { owner, expression: p.argument })], control: p.control }
+                } else { ImportedFloor::Unsupported { function_id: p.function_id, result_id: p.result_id } }
+            }).collect();
+            let exp2 = self.exp2_imports.iter().map(|p| {
+                let owner = Owner::Function(self.lookup_function[&p.function_id].handle);
+                let fun = &module.functions[self.lookup_function[&p.function_id].handle];
+                if p.direct && fun.expressions[p.producer] == p.expected
+                    && fun.expression_controls.get(&p.producer).copied() == p.control {
+                    ImportedExp2::Direct { function_id: p.function_id, result_id: p.result_id,
+                        type_id: p.type_id, set_id: p.set_id, instruction: p.instruction,
+                        producer: ExpressionRef { owner, expression: p.producer },
+                        arguments: [(p.input_id, ExpressionRef { owner, expression: p.argument })], control: p.control }
+                } else { ImportedExp2::Unsupported { function_id: p.function_id, result_id: p.result_id } }
+            }).collect();
+            let flow = self.flow_imports.iter().map(|p| {
+                let owner = Owner::Function(self.lookup_function[&p.function_id].handle);
+                let f = &module.functions[self.lookup_function[&p.function_id].handle];
+                let direct = p.direct && p.expected.iter().all(|(h, e)| f.expressions[*h] == *e);
+                let r = |expression| ExpressionRef { owner, expression };
+                match p.kind {
+                    PendingFlowKind::BinaryCall { callee_id, result_id, result, ids, handles } => {
+                        let callee = self.lookup_function[&callee_id].handle;
+                        ImportedFlow::BinaryCall { function_id: p.function_id, callee_id, callee, result_id,
+                            result: r(result), argument_ids: ids, arguments: [r(handles[0]), r(handles[1])],
+                            direct: direct && f.expressions[result] == crate::Expression::CallResult(callee) }
+                    },
+                    PendingFlowKind::Selection { id, condition } => ImportedFlow::Selection {
+                        function_id: p.function_id, condition_id: id, condition: r(condition), direct },
+                    PendingFlowKind::Store { ids, handles } => ImportedFlow::Store {
+                        function_id: p.function_id, pointer_id: ids[0], value_id: ids[1],
+                        pointer: r(handles[0]), value: r(handles[1]), direct },
+                }
+            }).collect();
+            ImportReport { sample_revision:1, samples648, flow_revision: 1, flow, flow_adapted_functions: self.flow_adapted_functions,
+                revision: REVISION, arithmetic, exp2, floor, compare, r2_865: r2_865.clone(), tolerance, strict_bitcasts865: strict_bitcasts865.clone() }
+        });
+        Ok((module, report))
     }
 
     fn parse_capability(&mut self, inst: Instruction) -> Result<(), Error> {
@@ -1869,6 +2128,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         let capability = self.next()?;
         let cap =
             spirv::Capability::from_u32(capability).ok_or(Error::UnknownCapability(capability))?;
+        if cap == spirv::Capability::FloatControls2 { self.float_controls2_cap = true; }
         if !SUPPORTED_CAPABILITIES.contains(&cap) {
             if self.options.strict_capabilities {
                 return Err(Error::UnsupportedCapability(cap));
@@ -1886,6 +2146,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         if left != 0 {
             return Err(Error::InvalidOperand);
         }
+        if name == "SPV_KHR_float_controls2" { self.float_controls2_ext = true; }
         if !SUPPORTED_EXTENSIONS.contains(&name.as_str()) {
             return Err(Error::UnsupportedExtension(name));
         }
@@ -1945,6 +2206,24 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
             variable_ids: self.data.by_ref().take(left as usize).collect(),
         };
         self.lookup_entry_point.insert(function_id, ep);
+        Ok(())
+    }
+
+    /// 865c: only `FPFastMathDefault <f32> <u32 0x7000F>` (the R2 carrier), once per entry.
+    fn parse_execution_mode_id865(&mut self, inst: Instruction) -> Result<(), Error> {
+        self.switch(ModuleState::ExecutionMode, inst.op)?;
+        inst.expect(5)?;
+        let entry = self.next()?;
+        let mode = self.next()?;
+        let ty = self.next()?;
+        let constant = self.next()?;
+        if mode != spirv::ExecutionMode::FPFastMathDefault as u32
+            || !self.lookup_entry_point.contains_key(&entry)
+            || self.r2_default865.iter().any(|d| d.0 == entry)
+        {
+            return Err(Error::UnsupportedExecutionMode(mode));
+        }
+        self.r2_default865.push((entry, ty, constant));
         Ok(())
     }
 
@@ -2097,6 +2376,28 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         let id = self.next()?;
         let mut dec = self.future_decor.remove(&id).unwrap_or_default();
         self.next_decoration(inst, 2, &mut dec)?;
+        if dec.no_contraction {
+            self.pending_no_contraction.insert(id);
+        }
+        // 865c: NoContraction is invalid in an R2 module; FPFastMathMode 0x7 is NoContraction only there.
+        if dec.no_contraction && !self.r2_default865.is_empty() {
+            return Err(Error::UnsupportedNoContraction(id));
+        }
+        if dec.r2_contraction865 {
+            if dec.no_contraction || self.r2_default865.is_empty() || self.input_version < 0x10200
+                || !self.float_controls2_cap || !self.float_controls2_ext
+            {
+                return Err(Error::UnsupportedNoContraction(id));
+            }
+            self.pending_no_contraction.insert(id);
+            self.r2_fp_ids865.push(id);
+        }
+        if dec.exp2_control {
+            if dec.no_contraction || self.input_version < 0x10200 || !self.float_controls2_cap || !self.float_controls2_ext {
+                return Err(Error::UnsupportedExp2Control(id));
+            }
+            self.pending_exp2.insert(id);
+        }
         self.future_decor.insert(id, dec);
         Ok(())
     }
@@ -2112,6 +2413,10 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
             .remove(&(id, member))
             .unwrap_or_default();
         self.next_decoration(inst, 3, &mut dec)?;
+        if dec.exp2_control { return Err(Error::UnsupportedExp2Control(id)); }
+        if dec.no_contraction {
+            return Err(Error::UnsupportedNoContraction(id));
+        }
         self.future_member_decor.insert((id, member), dec);
         Ok(())
     }
@@ -2767,6 +3072,20 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         let id = self.next()?;
         let type_lookup = self.lookup_type.lookup(type_id)?;
         let ty = type_lookup.handle;
+        // 865c: the R2 default constant is consumed here, never imported as a module constant.
+        if self.r2_default865.iter().any(|d| d.2 == id) {
+            inst.expect(4)?;
+            let value = self.next()?;
+            if module.types[ty].inner != crate::TypeInner::Scalar(crate::Scalar::U32)
+                || value != 0x7000F
+                || self.r2_const_seen865.contains(&id)
+            {
+                return Err(Error::UnsupportedExecutionMode(spirv::ExecutionMode::FPFastMathDefault as u32));
+            }
+            self.r2_const_seen865.push(id);
+            let _ = start;
+            return Ok(());
+        }
 
         let literal = match module.types[ty].inner {
             crate::TypeInner::Scalar(crate::Scalar {
@@ -2806,7 +3125,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                 let low = self.next()?;
                 match width {
                     // https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#Literal
-                    // If a numeric type’s bit width is less than 32-bits, the value appears in the low-order bits of the word.
+                    // If a numeric typeÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¾ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢s bit width is less than 32-bits, the value appears in the low-order bits of the word.
                     2 => crate::Literal::F16(f16::from_bits(low as u16)),
                     4 => crate::Literal::F32(f32::from_bits(low)),
                     8 => {
@@ -3271,5 +3590,91 @@ mod test {
             0x01, 0x00, 0x00, 0x00,
         ];
         let _ = super::parse_u8_slice(&bin, &Default::default()).unwrap();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PendingFlowKind {
+    BinaryCall { callee_id: u32, result_id: u32, result: Handle<crate::Expression>, ids: [u32; 2], handles: [Handle<crate::Expression>; 2] },
+    Selection { id: u32, condition: Handle<crate::Expression> },
+    Store { ids: [u32; 2], handles: [Handle<crate::Expression>; 2] },
+}
+struct PendingFlow {
+    function_id: u32, kind: PendingFlowKind, direct: bool,
+    expected: Vec<(Handle<crate::Expression>, crate::Expression)>,
+}
+struct PendingArithmetic {
+    function_id: u32, result_id: u32, type_id: u32,
+    producer: Handle<crate::Expression>, expected: crate::Expression, arguments: [Handle<crate::Expression>;2], ids: [u32;2], direct: bool,
+}
+fn arithmetic_arguments(expr: &crate::Expression) -> Option<[Handle<crate::Expression>;2]> {
+    match *expr {
+        crate::Expression::Binary { op: crate::BinaryOperator::Add | crate::BinaryOperator::Subtract | crate::BinaryOperator::Multiply, left, right } => Some([left,right]),
+        crate::Expression::Math { fun: crate::MathFunction::Dot, arg, arg1: Some(right), .. } => Some([arg,right]),
+        _ => None,
+    }
+}
+impl<I: Iterator<Item=u32>> Frontend<I> {
+    fn record_import(&mut self, ctx: &BlockContext, result_id: u32, type_id: u32,
+        producer: Handle<crate::Expression>, ids: [u32;2]) {
+        if let Some(report) = self.correspondence.as_mut() {
+            if let Some(arguments) = arithmetic_arguments(&ctx.expressions[producer]) {
+                let direct = self.lookup_expression.get(&ids[0]).map(|v|v.handle) == Some(arguments[0])
+                    && self.lookup_expression.get(&ids[1]).map(|v|v.handle) == Some(arguments[1]);
+                report.push(PendingArithmetic { function_id: self.correspondence_function, result_id, type_id, producer, expected: ctx.expressions[producer].clone(), arguments, ids, direct });
+            }
+        }
+    }
+}
+
+struct PendingTolerance865 {
+    function_id: u32, result_id: u32, type_id: u32, kind: u32,
+    producer: Handle<crate::Expression>, expected: crate::Expression,
+    arguments: Vec<(u32, Handle<crate::Expression>)>, direct: bool,
+    control: Option<crate::ArithmeticControl>,
+}
+
+struct PendingCompare865 {
+    function_id: u32, result_id: u32, type_id: u32, opcode: u32,
+    producer: Handle<crate::Expression>, expected: crate::Expression,
+    arguments: [Handle<crate::Expression>; 2], ids: [u32; 2], direct: bool,
+    control: Option<crate::ArithmeticControl>,
+}
+
+struct PendingExp2 {
+    function_id: u32, result_id: u32, type_id: u32, set_id: u32, instruction: u32,
+    producer: Handle<crate::Expression>, expected: crate::Expression,
+    argument: Handle<crate::Expression>, input_id: u32, direct: bool,
+    control: Option<crate::ArithmeticControl>,
+}
+
+#[derive(Clone)]
+struct PendingSample648 {
+    function_id:u32, sample_id:u32, type_id:u32, sample:Handle<crate::Expression>, expected:crate::Expression,
+    coordinate:(u32,Handle<crate::Expression>), lod:(u32,Handle<crate::Expression>), expected_coordinate:crate::Expression, expected_lod:crate::Expression, direct:bool,
+}
+struct PendingSampleSelection648 { sample:PendingSample648, result_id:u32, type_id:u32, result:Handle<crate::Expression>, expected:crate::Expression }
+impl<I:Iterator<Item=u32>> Frontend<I>{
+    fn record_sample648(&mut self,ctx:&BlockContext,id:u32,ty:u32,h:Handle<crate::Expression>,coordinate_id:u32,lod_id:u32){
+        if self.correspondence.is_none(){return}
+        if let crate::Expression::ImageSample{coordinate,level:crate::SampleLevel::Exact(lod),..}=ctx.expressions[h]{
+            let direct=self.lookup_expression.get(&coordinate_id).is_some_and(|x|x.handle==coordinate)&&self.lookup_expression.get(&lod_id).is_some_and(|x|x.handle==lod);
+            self.sample_imports648.push(PendingSample648{function_id:self.correspondence_function,sample_id:id,type_id:ty,sample:h,expected:ctx.expressions[h].clone(),coordinate:(coordinate_id,coordinate),lod:(lod_id,lod),expected_coordinate:ctx.expressions[coordinate].clone(),expected_lod:ctx.expressions[lod].clone(),direct});
+        }
+    }
+    fn record_sample_selection648(&mut self,ctx:&BlockContext,id:u32,ty:u32,base_id:u32,h:Handle<crate::Expression>){
+        if self.correspondence.is_none(){return}
+        if let Some(p)=self.sample_imports648.iter().find(|p|p.function_id==self.correspondence_function&&p.sample_id==base_id){
+            self.sample_selections648.push(PendingSampleSelection648{sample:p.clone(),result_id:id,type_id:ty,result:h,expected:ctx.expressions[h].clone()});
+        }
+    }
+    fn finish_samples648(&self,module:&crate::Module)->Vec<crate::correspondence::ImportedSample648>{
+        use crate::correspondence::*;
+        self.sample_selections648.iter().map(|r|{let p=&r.sample;let h=self.lookup_function[&p.function_id].handle;let f=&module.functions[h];let owner=Owner::Function(h);let at=|expression|ExpressionRef{owner,expression};
+            let unchanged=f.expressions.try_get(p.sample).is_ok_and(|e|e==&p.expected)&&f.expressions.try_get(r.result).is_ok_and(|e|e==&r.expected)&&f.expressions.try_get(p.coordinate.1).is_ok_and(|e|e==&p.expected_coordinate)&&f.expressions.try_get(p.lod.1).is_ok_and(|e|e==&p.expected_lod);
+            let selected=matches!(r.expected,crate::Expression::AccessIndex{base,index:0}if base==p.sample);
+            if p.direct&&unchanged&&selected {ImportedSample648::Direct{function_id:p.function_id,sample_id:p.sample_id,sample_type_id:p.type_id,result_id:r.result_id,type_id:r.type_id,sample:at(p.sample),producer:at(r.result),coordinate:(p.coordinate.0,at(p.coordinate.1)),lod:(p.lod.0,at(p.lod.1)),coordinate_expression:p.expected_coordinate.clone(),lod_expression:p.expected_lod.clone()}}
+            else{ImportedSample648::Unsupported{function_id:p.function_id,sample_id:p.sample_id,result_id:r.result_id}}
+        }).collect()
     }
 }
