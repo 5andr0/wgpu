@@ -20,17 +20,8 @@ OpExecutionMode %181 OutputPrimitivesEXT 1
 OpMemberDecorate %135 0 BuiltIn Position
 OpDecorate %135 Block
 OpDecorate %141 BuiltIn PrimitiveTriangleIndicesEXT
-OpMemberDecorate %4 0 Offset 0
-OpMemberDecorate %7 0 Offset 0
-OpMemberDecorate %9 0 Offset 0
 OpMemberDecorate %10 0 Offset 0
 OpMemberDecorate %10 1 Offset 16
-OpDecorate %11 ArrayStride 16
-OpDecorate %13 ArrayStride 16
-OpMemberDecorate %15 0 Offset 0
-OpMemberDecorate %15 1 Offset 48
-OpMemberDecorate %15 2 Offset 64
-OpMemberDecorate %15 3 Offset 68
 OpMemberDecorate %16 0 Offset 0
 OpMemberDecorate %16 1 Offset 16
 OpDecorate %23 BuiltIn LocalInvocationIndex

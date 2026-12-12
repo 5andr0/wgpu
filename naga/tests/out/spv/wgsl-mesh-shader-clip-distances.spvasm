@@ -17,16 +17,6 @@ OpMemberDecorate %22 0 BuiltIn Position
 OpMemberDecorate %22 1 BuiltIn ClipDistance
 OpDecorate %22 Block
 OpDecorate %28 BuiltIn PrimitiveTriangleIndicesEXT
-OpDecorate %5 ArrayStride 4
-OpMemberDecorate %8 0 Offset 0
-OpMemberDecorate %8 1 Offset 16
-OpMemberDecorate %10 0 Offset 0
-OpDecorate %11 ArrayStride 32
-OpDecorate %13 ArrayStride 16
-OpMemberDecorate %15 0 Offset 0
-OpMemberDecorate %15 1 Offset 96
-OpMemberDecorate %15 2 Offset 112
-OpMemberDecorate %15 3 Offset 116
 OpDecorate %20 BuiltIn LocalInvocationIndex
 %2 = OpTypeVoid
 %3 = OpTypeFloat 32
