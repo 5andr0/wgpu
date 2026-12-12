@@ -38,6 +38,7 @@
                 Constant(0),
             ],
             named_expressions: {},
+            expression_controls: {},
             body: [
                 DebugPrintf(
                     format: "value = %u",
@@ -66,6 +67,7 @@
                 local_variables: [],
                 expressions: [],
                 named_expressions: {},
+                expression_controls: {},
                 body: [
                     Call(
                         function: 0,
