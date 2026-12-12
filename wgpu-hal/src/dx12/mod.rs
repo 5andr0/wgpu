@@ -789,8 +789,9 @@ pub struct Device {
     render_doc: auxil::renderdoc::RenderDoc,
     null_rtv_handle: descriptor::Handle,
     mem_allocator: Allocator,
-    compiler_container: Arc<shader_compilation::CompilerContainer>,
+    // Drop cached COM blobs before the last reference to the compiler DLL.
     shader_cache: Mutex<ShaderCache>,
+    compiler_container: Arc<shader_compilation::CompilerContainer>,
     counters: Arc<wgt::HalCounters>,
     limits: wgt::Limits,
     sampler_index_share: bool,

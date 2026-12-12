@@ -564,9 +564,11 @@ pub struct Dx12BackendOptions {
     /// Applies to generated and passthrough HLSL, but cannot change precompiled DXIL.
     /// This setting has no environment variable; [`Self::with_env`] preserves it.
     pub dxc_denormal_mode: Option<DxcDenormalMode>,
-    /// Private experimental fixed-pair caller qualification; default false, never inferred from version.
+    /// Enable qualified dynamic DXC and its built-in validator for experimental arithmetic controls.
+    /// This defaults to false and is never inferred from the compiler version.
     pub experimental_arithmetic_control_out_results: bool,
-    /// Exact SDK validator selected by the experimental caller; held by the HAL compiler owner.
+    /// Leave this unset to use the validator from the selected compiler.
+    /// When qualification is enabled, an explicit path must identify the same compiler file.
     pub experimental_dxc_validator_path: Option<String>,
     /// Presentation system to use.
     pub presentation_system: Dx12SwapchainKind,

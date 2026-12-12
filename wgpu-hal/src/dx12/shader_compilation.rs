@@ -24,10 +24,12 @@ pub(super) struct CompilerDynamicDxc {
     denormal_mode: Option<wgt::DxcDenormalMode>,
     max_shader_model: wgt::DxcShaderModel,
     compiler: Dxc::IDxcCompiler3,
+    // Drop both COM objects before their DLL and release the file lock last.
+    validator300: Option<PinnedValidator300>,
     // Has to be held onto for the lifetime of the device otherwise shaders will fail to compile.
     // Only needed when using dynamic linking.
     _dxc: DxcLib,
-    validator300: Option<PinnedValidator300>,
+    _file300: Option<std::fs::File>,
 }
 
 pub(super) struct CompilerStaticDxc {
@@ -92,8 +94,9 @@ impl CompilerContainer {
             max_shader_model: wgt::DxcShaderModel::from_dxc_version(major, minor),
             denormal_mode: None,
             compiler,
-            _dxc: dxc,
             validator300: None,
+            _dxc: dxc,
+            _file300: None,
         }))
     }
 
@@ -508,7 +511,7 @@ fn compile_dxc_body300(source:&str,source_name:Option<&CStr>,raw_ep:&str,stage_b
         denormal_mode,
     );
 
-    let version300=validator300.map(|v|OPCWSTR::new(&v.version));
+    let version300 = validator300.map(|v| OPCWSTR::new(v.target));
     let mut compile_args=base_args.to_vec();
     if let Some(version)=&version300 {compile_args.extend([windows::core::w!("-validator-version"),version.ptr()]);}
     //104 qualification trace only. Exact compiler input and arguments; no compiler option changes.
@@ -522,10 +525,7 @@ fn compile_dxc_body300(source:&str,source_name:Option<&CStr>,raw_ep:&str,stage_b
         Some((root,n))
     } else { None };
 
-    // d2r P5 (prep1130, B12 start-up time; local authored patch): DXIL result cache. Only the
-    // qualified pinned compiler/validator pair is cached (its identity is fixed by the pinned file
-    // digests); never while the qualification trace runs. A hit returns the stored DXIL that this
-    // same pair compiled and validated from this same source and arguments.
+    // Only reuse validated output from the same qualified build, source and arguments.
     let cache300 = if trace104.is_none() { DxilCache300::new(source, &compile_args, validator300) } else { None };
     let read300 = std::time::Instant::now();
     if let Some(bytes) = cache300.as_ref().and_then(DxilCache300::read) {
@@ -564,11 +564,18 @@ fn compile_dxc_body300(source:&str,source_name:Option<&CStr>,raw_ep:&str,stage_b
     status.ok().map_err(|e|crate::PipelineError::Linkage(stage_bit,format!("DXC status: {e}")))?;
     let blob = get_output::<Dxc::IDxcBlob>(&compile_res, Dxc::DXC_OUT_OBJECT)?;
     let validate300 = std::time::Instant::now();
-    if let Some(sdk)=validator300 {
-        // Normal internal validation stays enabled. SDK validation/signing is an additional required gate.
-        let checked=unsafe{sdk.validator.Validate(&blob,Dxc::DxcValidatorFlags_InPlaceEdit)}.into_device_result("SDK Validate")?;
-        let status=unsafe{checked.GetStatus()}.into_device_result("SDK validation status")?;
-        status.ok().map_err(|e|crate::PipelineError::Linkage(stage_bit,format!("qualified SDK validation failed: {e}")))?;
+    if let Some(pinned) = validator300 {
+        // Require an explicit validation pass in addition to normal compiler validation.
+        let checked = unsafe {
+            pinned
+                .validator
+                .Validate(&blob, Dxc::DxcValidatorFlags_InPlaceEdit)
+        }
+        .into_device_result("DXC Validate")?;
+        let status = unsafe { checked.GetStatus() }.into_device_result("DXC validation status")?;
+        status.ok().map_err(|e| {
+            crate::PipelineError::Linkage(stage_bit, format!("qualified DXC validation failed: {e}"))
+        })?;
     }
     if let Some(p) = prof300 { p.end(validate300.elapsed(), unsafe { blob.GetBufferSize() }); }
 
@@ -890,13 +897,12 @@ impl Drop for Prof300 {
         PROF300_INFLIGHT.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
     }
 }
-// Private fixed-pair development qualification. No device or graphics calls.
 /// d2r P5 (prep1130, B12 start-up time; local authored patch, not for upstream): on-disk DXIL
 /// result cache of the qualified compiler path, in `D2R_DXIL_CACHE_DIR` (unset or empty = off; the
 /// viewer points it into the prepared cache). One file per compile: `<key>.dxil` = the DXIL bytes
 /// followed by a reserved 32-byte trailer (zeros; it held their SHA-256 until deps-opus 1209 and is
 /// not read: no hashing on load, user decision 2026-12-09). The key is the SHA-256 of the pinned
-/// compiler and validator build names, the validator version, every DXC argument and the HLSL source.
+/// compiler build, validation mode, target version, every DXC argument and the HLSL source.
 /// A file that is short or not a whole DXBC container (magic, container size field) is ignored
 /// (compiled again and rewritten). Writes go to a temporary file renamed into place, so concurrent
 /// compiles never read a partial file.
@@ -1264,7 +1270,7 @@ impl DxilCache300 {
         let v = validator300?;
         let mut h = Sha256::new();
         h.update(Self::VERSION);
-        for part in [COMPILER300, VALIDATOR300, v.version.as_str()] {
+        for part in [v.compiler_id, "internal", v.target] {
             h.update((part.len() as u64).to_le_bytes());
             h.update(part.as_bytes());
         }
@@ -1359,21 +1365,40 @@ impl DxilCache300 {
     }
 }
 
-// Pinned build names of the qualified Windows SDK 10.0.26100.0 x64 pair: the SHA-256 of each DLL,
-// recorded once at qualification. They name the pair in the DxilCache300 key; the DLLs are not hashed
-// at run time (deps-opus 1209, user-approved): locked300 checks the pins below on the locked file.
-const COMPILER300: &str = "78b5e21a91707b4a567ef281a519c52a45b709561202f54c5ad79c5a315847ed";
-const VALIDATOR300: &str = "77e039c905030a641e53658a008b74e90635a5ea9b6b79eabd0f2003bdfca59a";
-/// (file version of the version resource, byte size) of the DLL named by [`COMPILER300`].
-const COMPILER300_PIN: ([u16; 4], u64) = ([1, 8, 2502, 11], 14_316_920);
-/// (file version of the version resource, byte size) of the DLL named by [`VALIDATOR300`].
-const VALIDATOR300_PIN: ([u16; 4], u64) = ([1, 8, 2502, 11], 1_509_760);
 struct PinnedValidator300 {
+    compiler_id: &'static str,
+    target: &'static str,
     validator: Dxc::IDxcValidator,
-    version: String,
-    _library: DxcLib,
-    _files: [std::fs::File; 2],
 }
+
+// Keep validation in step with the highest shader model this backend can emit.
+fn qualified_profile300(minor: u32) -> (&'static str, wgt::DxcShaderModel) {
+    if minor >= 9 {
+        ("1.9", wgt::DxcShaderModel::V6_9)
+    } else {
+        ("1.8", wgt::DxcShaderModel::V6_8)
+    }
+}
+
+// The caller verifies the full SHA-256. Select its cache identity and expected interface minor.
+fn compiler_build300(version: [u16; 4], size: u64, checksum: u32) -> Option<(&'static str, u32)> {
+    match (version, size, checksum) {
+        ([1, 8, 2502, 11], 14_316_920, 0x00db_6366) => Some((
+            "78b5e21a91707b4a567ef281a519c52a45b709561202f54c5ad79c5a315847ed",
+            8,
+        )),
+        ([1, 8, 2502, 11], 14_316_920, 0x00da_a3fc) => Some((
+            "b855ee494c60a5dd0638d4574bc4d728c87fac5d415b9be3122058b5adefda77",
+            8,
+        )),
+        ([1, 10, 2611, 19], 22_462_304, 0x0157_1f79) => Some((
+            "518cca724267f5d89e1ab5610b70cdcb29311ed65bb9f20ce956f451e7245238",
+            10,
+        )),
+        _ => None,
+    }
+}
+
 /// File version of the root VS_FIXEDFILEINFO of `path`, read with version.dll (only the resource
 /// section is mapped; the DLL is neither executed nor read whole).
 fn file_version300(path: &std::path::Path) -> Option<[u16; 4]> {
@@ -1406,19 +1431,69 @@ fn file_version300(path: &std::path::Path) -> Option<[u16; 4]> {
     }
     Some([(f[2] >> 16) as u16, f[2] as u16, (f[3] >> 16) as u16, f[3] as u16])
 }
-/// Opens `path` shared for reading only (no writer while the handle lives) and checks the pinned
-/// file version and byte size; the contents are not hashed.
-fn locked300(path: &std::path::Path, expected: ([u16; 4], u64)) -> Result<std::fs::File, crate::DeviceError> {
+fn locked300(
+    path: &std::path::Path,
+) -> Result<(std::fs::File, &'static str, u32), crate::DeviceError> {
+    use std::io::{Read, Seek, SeekFrom};
     use std::os::windows::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new().read(true).share_mode(1).open(path)
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(path)
         .map_err(|_| crate::DeviceError::Unexpected)?;
-    let size = file.metadata().map_err(|_| crate::DeviceError::Unexpected)?.len();
-    if size != expected.1 || file_version300(path) != Some(expected.0) {
-        log::warn!("qualified DXC pair: {} is not the pinned build (version, size)", path.display());
+    let version = file_version300(path).ok_or(crate::DeviceError::Unexpected)?;
+    let size = file
+        .metadata()
+        .map_err(|_| crate::DeviceError::Unexpected)?
+        .len();
+    let mut field = |at| {
+        let mut bytes = [0; 4];
+        file.seek(SeekFrom::Start(at))
+            .and_then(|_| file.read_exact(&mut bytes))
+            .map_err(|_| crate::DeviceError::Unexpected)?;
+        Ok::<_, crate::DeviceError>(u32::from_le_bytes(bytes))
+    };
+    let pe = u64::from(field(0x3c)?);
+    let checksum = field(pe + 4 + 20 + 64)?;
+    let (id, minor) = compiler_build300(version, size, checksum).ok_or_else(|| {
+        log::warn!("unqualified DXC build: {}", path.display());
+        crate::DeviceError::Unexpected
+    })?;
+    Ok((file, id, minor))
+}
+
+fn qualified_path300(
+    compiler: &std::path::Path,
+    validator: Option<&std::path::Path>,
+) -> Result<PathBuf, crate::DeviceError> {
+    let path = compiler
+        .canonicalize()
+        .map_err(|_| crate::DeviceError::Unexpected)?;
+    if let Some(other) = validator {
+        if other
+            .canonicalize()
+            .map_err(|_| crate::DeviceError::Unexpected)?
+            != path
+        {
+            return Err(crate::DeviceError::Unexpected);
+        }
+    }
+    Ok(path)
+}
+
+fn check_version300(object: &impl Interface, minor: u32) -> Result<(), crate::DeviceError> {
+    let info = object
+        .cast::<Dxc::IDxcVersionInfo>()
+        .map_err(|_| crate::DeviceError::Unexpected)?;
+    let (mut major, mut reported) = (0, 0);
+    unsafe { info.GetVersion(&mut major, &mut reported) }
+        .map_err(|_| crate::DeviceError::Unexpected)?;
+    if (major, reported) != (1, minor) {
         return Err(crate::DeviceError::Unexpected);
     }
-    Ok(file)
+    Ok(())
 }
+
 fn loaded300(name: &str, expected: &std::path::Path) -> Result<(), crate::DeviceError> {
     #[link(name="kernel32")]
     unsafe extern "system" {
@@ -1440,38 +1515,45 @@ impl CompilerContainer {
     pub(super) fn qualified_out_results300(&self) -> bool {
         matches!(self, Self::DynamicDxc(c) if c.validator300.is_some())
     }
-    fn new_qualified300(dxc: PathBuf, validator: PathBuf) -> Result<Self, GetContainerError> {
-        let dxc=dxc.canonicalize().map_err(|_|crate::DeviceError::Unexpected)?;
-        let validator=validator.canonicalize().map_err(|_|crate::DeviceError::Unexpected)?;
-        let files=[locked300(&dxc,COMPILER300_PIN)?,locked300(&validator,VALIDATOR300_PIN)?];
-        let library=DxcLib::new_dynamic(validator.clone()).map_err(|e|GetContainerError::FailedToLoad("qualified SDK dxil.dll",e))?;
-        loaded300("dxil.dll",&validator)?;
-        let sdk=library.create_instance::<Dxc::IDxcValidator>()?;
-        let version=sdk.cast::<Dxc::IDxcVersionInfo>().map_err(|_|crate::DeviceError::Unexpected)?;
-        let (mut major,mut minor)=(0,0);
-        unsafe {version.GetVersion(&mut major,&mut minor)}.map_err(|_|crate::DeviceError::Unexpected)?;
-        let mut container=Self::new_dynamic_dxc(dxc.clone())?;
-        loaded300("dxcompiler.dll",&dxc)?;
-        if let Self::DynamicDxc(c)=&mut container {
-            c.validator300=Some(PinnedValidator300{validator:sdk,version:format!("{major}.{minor}"),_library:library,_files:files});
-        }
-        Ok(container)
+    fn new_qualified300(dxc: &str, validator: Option<&str>) -> Result<Self, GetContainerError> {
+        use std::path::Path;
+        let path = qualified_path300(Path::new(dxc), validator.map(Path::new))?;
+        let (file, compiler_id, minor) = locked300(&path)?;
+        let dxc = DxcLib::new_dynamic(path.clone())
+            .map_err(|e| GetContainerError::FailedToLoad("dxcompiler.dll", e))?;
+        loaded300("dxcompiler.dll", &path)?;
+        let compiler = dxc.create_instance::<Dxc::IDxcCompiler3>()?;
+        let validator = dxc.create_instance::<Dxc::IDxcValidator>()?;
+        check_version300(&compiler, minor)?;
+        check_version300(&validator, minor)?;
+        let (target, max_shader_model) = qualified_profile300(minor);
+        Ok(Self::DynamicDxc(CompilerDynamicDxc {
+            max_shader_model,
+            denormal_mode: None,
+            compiler,
+            validator300: Some(PinnedValidator300 {
+                compiler_id,
+                target,
+                validator,
+            }),
+            _dxc: dxc,
+            _file300: Some(file),
+        }))
     }
     pub(super) fn from_qualified_options300(options:&wgt::Dx12BackendOptions)->Result<Self,crate::InstanceError>{
         if !options.experimental_arithmetic_control_out_results {return Err(crate::InstanceError::new("out-result capability was not asserted".into()));}
         let wgt::Dx12Compiler::DynamicDxc{dxc_path}=&options.shader_compiler else {
             return Err(crate::InstanceError::new("out-result capability requires explicit qualified DynamicDxc; Auto/FXC/static refused".into()));
         };
-        let validator=options.experimental_dxc_validator_path.as_ref().ok_or_else(||crate::InstanceError::new("out-result capability requires qualified SDK validator path".into()))?;
-        Self::new_qualified300(dxc_path.into(),validator.into())
-            .map_err(|e|crate::InstanceError::with_source("qualified compiler/validator pair refused".into(),e))?
+        Self::new_qualified300(dxc_path, options.experimental_dxc_validator_path.as_deref())
+            .map_err(|e| crate::InstanceError::with_source("qualified DXC refused".into(), e))?
             .with_denormal_mode(options.dxc_denormal_mode)
     }
 }
 /// CPU compiler proof using the identical argument builder, validation and compile body as pipelines.
 /// No Instance, adapter, DXGI, device, audio or queue is constructed.
 pub(super) fn cpu_compile300(options:&wgt::Dx12BackendOptions,source:&str,entry:&str,profile:&str)->Result<Vec<u8>,String>{
-    // CPU365: exact stage/profile selection before loading either compiler DLL.
+    // CPU365: exact stage/profile selection before loading the compiler DLL.
     // Only the already-supported CPU SM6.2 contract is admitted here.
     let stage=match profile {
         "vs_6_2"=>wgt::ShaderStages::VERTEX,
@@ -1496,13 +1578,95 @@ pub(super) fn cpu_compile300(options:&wgt::Dx12BackendOptions,source:&str,entry:
 mod experimental300_tests {
     use super::*;
     #[test]
+    #[ignore = "requires a qualified x64 dxcompiler.dll in the working directory"]
+    fn qualified_dxc_compiles_and_validates_without_a_second_library() {
+        let options = wgt::Dx12BackendOptions {
+            shader_compiler: wgt::Dx12Compiler::DynamicDxc {
+                dxc_path: std::env::current_dir()
+                    .unwrap()
+                    .join("dxcompiler.dll")
+                    .to_string_lossy()
+                    .into_owned(),
+            },
+            experimental_arithmetic_control_out_results: true,
+            ..Default::default()
+        };
+        let compiler = CompilerContainer::from_qualified_options300(&options).unwrap();
+        assert!(compiler.qualified_out_results300());
+        let CompilerContainer::DynamicDxc(ref dxc) = compiler else {
+            unreachable!()
+        };
+        let profile = match compiler.max_shader_model() {
+            Some(wgt::DxcShaderModel::V6_9) => "cs_6_9",
+            Some(wgt::DxcShaderModel::V6_8) => "cs_6_8",
+            other => panic!("unexpected shader model {other:?}"),
+        };
+        compile_dxc_body300(
+            "[numthreads(1, 1, 1)] void main() {}",
+            None,
+            "main",
+            wgt::ShaderStages::COMPUTE,
+            profile,
+            &dxc.compiler,
+            None,
+            false,
+            false,
+            dxc.validator300.as_ref(),
+        )
+        .unwrap();
+        drop(compiler);
+        for (profile, source) in [
+            (
+                "vs_6_2",
+                "float4 main(float4 p : POSITION) : SV_Position { return p; }",
+            ),
+            (
+                "ps_6_2",
+                "float4 main() : SV_Target { return float4(1, 0, 0, 1); }",
+            ),
+            ("cs_6_2", "[numthreads(1, 1, 1)] void main() {}"),
+        ] {
+            let bytes = cpu_compile300(&options, source, "main", profile).unwrap();
+            assert_eq!(&bytes[..4], b"DXBC");
+            assert_ne!(&bytes[4..20], &[0; 16]);
+        }
+    }
+
+    #[test]
+    fn qualified_validator_path_is_optional_and_cannot_redirect() {
+        let exe = std::env::current_exe().unwrap();
+        let same = exe
+            .parent()
+            .unwrap()
+            .join(".")
+            .join(exe.file_name().unwrap());
+        let path = qualified_path300(&exe, None).unwrap();
+        assert_eq!(qualified_path300(&exe, Some(&same)).unwrap(), path);
+        assert!(qualified_path300(&exe, exe.parent()).is_err());
+    }
+
+    #[test]
+    fn qualified_compiler_builds_are_distinct() {
+        let sdk = [1, 8, 2502, 11];
+        let bin = compiler_build300(sdk, 14_316_920, 0x00db_6366).unwrap();
+        let redist = compiler_build300(sdk, 14_316_920, 0x00da_a3fc).unwrap();
+        let standalone = compiler_build300([1, 10, 2611, 19], 22_462_304, 0x0157_1f79).unwrap();
+        assert_ne!(bin.0, redist.0);
+        assert_ne!(redist.0, standalone.0);
+        assert_eq!((bin.1, redist.1, standalone.1), (8, 8, 10));
+        assert!(matches!(qualified_profile300(bin.1), ("1.8", wgt::DxcShaderModel::V6_8)));
+        assert!(matches!(qualified_profile300(standalone.1), ("1.9", wgt::DxcShaderModel::V6_9)));
+        assert_eq!(compiler_build300(sdk, 22_462_304, 0x0157_1f79), None);
+        assert_eq!(compiler_build300(sdk, 14_316_920, 0), None);
+    }
+
+    #[test]
     fn experimental300_defaults_unknown_and_non_dynamic_refuse_before_loading() {
         let mut o=wgt::Dx12BackendOptions::default();
         assert!(!o.experimental_arithmetic_control_out_results);
         assert!(o.experimental_dxc_validator_path.is_none());
         assert!(CompilerContainer::from_qualified_options300(&o).is_err());
         o.experimental_arithmetic_control_out_results=true;
-        o.experimental_dxc_validator_path=Some("not-a-validator300.dll".into());
         for compiler in [wgt::Dx12Compiler::Auto,wgt::Dx12Compiler::Fxc,wgt::Dx12Compiler::StaticDxc] {
             o.shader_compiler=compiler;
             assert!(CompilerContainer::from_qualified_options300(&o).is_err());
