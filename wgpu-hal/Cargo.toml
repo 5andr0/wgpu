@@ -226,6 +226,18 @@ cfg-if.workspace = true
 log = { workspace = true }
 raw-window-handle.workspace = true
 thiserror.workspace = true
+# d2r: DXIL cache bundle (dx12 backend). Pure-Rust Zstd and the bundle digest.
+sha2 = { version = "=0.10.9" }
+structured-zstd = { version = "=0.4.4", default-features = false, features = [
+    "std",
+    "hash",
+    "ldm",
+    "kernel-scalar",
+    "kernel-sse",
+    "kernel-bmi2",
+    "kernel-avx2",
+    "kernel-neon",
+] }
 
 # Target agnostic dependencies used only in backends.
 arrayvec = { workspace = true, optional = true }

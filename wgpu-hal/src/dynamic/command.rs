@@ -300,7 +300,13 @@ pub trait DynCommandEncoder: DynResource + core::fmt::Debug {
 
 impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
     unsafe fn begin_encoding(&mut self, label: Label) -> Result<(), DeviceError> {
-        unsafe { C::begin_encoding(self, label) }
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = { unsafe { C::begin_encoding(self, label) } };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::BEGIN, t1253);
+        r1253
     }
 
     unsafe fn discard_encoding(&mut self) {
@@ -308,11 +314,19 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
     }
 
     unsafe fn end_encoding(&mut self) -> Result<Box<dyn DynCommandBuffer>, DeviceError> {
-        unsafe { C::end_encoding(self) }.map(|cb| {
-            let boxed_command_buffer: Box<<C::A as Api>::CommandBuffer> = Box::new(cb);
-            let boxed_command_buffer: Box<dyn DynCommandBuffer> = boxed_command_buffer;
-            boxed_command_buffer
-        })
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            unsafe { C::end_encoding(self) }.map(|cb| {
+                let boxed_command_buffer: Box<<C::A as Api>::CommandBuffer> = Box::new(cb);
+                let boxed_command_buffer: Box<dyn DynCommandBuffer> = boxed_command_buffer;
+                boxed_command_buffer
+            })
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::CLOSE, t1253);
+        r1253
     }
 
     unsafe fn reset_all(&mut self, command_buffers: Vec<Box<dyn DynCommandBuffer>>) {
@@ -320,26 +334,54 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
     }
 
     unsafe fn transition_buffers(&mut self, barriers: &[BufferBarrier<'_, dyn DynBuffer>]) {
-        let barriers = barriers.iter().map(|barrier| BufferBarrier {
-            buffer: barrier.buffer.expect_downcast_ref(),
-            usage: barrier.usage.clone(),
-        });
-        unsafe { self.transition_buffers(barriers) };
+        #[cfg(dx12)]
+        crate::timing1253::count(crate::timing1253::N_BARRIERS, barriers.len() as u64); // d2r bundles1253
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let barriers = barriers.iter().map(|barrier| BufferBarrier {
+                buffer: barrier.buffer.expect_downcast_ref(),
+                usage: barrier.usage.clone(),
+            });
+            unsafe { self.transition_buffers(barriers) };
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::BARRIER, t1253);
+        r1253
     }
 
     unsafe fn transition_textures(&mut self, barriers: &[TextureBarrier<'_, dyn DynTexture>]) {
-        let barriers = barriers.iter().map(|barrier| TextureBarrier {
-            texture: barrier.texture.expect_downcast_ref(),
-            usage: barrier.usage.clone(),
-            range: barrier.range,
-            queue_family_ownership_transfer: barrier.queue_family_ownership_transfer,
-        });
-        unsafe { self.transition_textures(barriers) };
+        #[cfg(dx12)]
+        crate::timing1253::count(crate::timing1253::N_BARRIERS, barriers.len() as u64); // d2r bundles1253
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let barriers = barriers.iter().map(|barrier| TextureBarrier {
+                texture: barrier.texture.expect_downcast_ref(),
+                usage: barrier.usage.clone(),
+                range: barrier.range,
+                queue_family_ownership_transfer: barrier.queue_family_ownership_transfer,
+            });
+            unsafe { self.transition_textures(barriers) };
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::BARRIER, t1253);
+        r1253
     }
 
     unsafe fn clear_buffer(&mut self, buffer: &dyn DynBuffer, range: MemoryRange) {
-        let buffer = buffer.expect_downcast_ref();
-        unsafe { C::clear_buffer(self, buffer, range) };
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let buffer = buffer.expect_downcast_ref();
+            unsafe { C::clear_buffer(self, buffer, range) };
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::OTHER, t1253);
+        r1253
     }
 
     unsafe fn copy_buffer_to_buffer(
@@ -348,11 +390,19 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
         dst: &dyn DynBuffer,
         regions: &[BufferCopy],
     ) {
-        let src = src.expect_downcast_ref();
-        let dst = dst.expect_downcast_ref();
-        unsafe {
-            C::copy_buffer_to_buffer(self, src, dst, regions.iter().copied());
-        }
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let src = src.expect_downcast_ref();
+            let dst = dst.expect_downcast_ref();
+            unsafe {
+                C::copy_buffer_to_buffer(self, src, dst, regions.iter().copied());
+            }
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::OTHER, t1253);
+        r1253
     }
 
     unsafe fn copy_texture_to_texture(
@@ -362,11 +412,19 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
         dst: &dyn DynTexture,
         regions: &[TextureCopy],
     ) {
-        let src = src.expect_downcast_ref();
-        let dst = dst.expect_downcast_ref();
-        unsafe {
-            C::copy_texture_to_texture(self, src, src_usage, dst, regions.iter().cloned());
-        }
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let src = src.expect_downcast_ref();
+            let dst = dst.expect_downcast_ref();
+            unsafe {
+                C::copy_texture_to_texture(self, src, src_usage, dst, regions.iter().cloned());
+            }
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::OTHER, t1253);
+        r1253
     }
 
     unsafe fn copy_buffer_to_texture(
@@ -375,11 +433,19 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
         dst: &dyn DynTexture,
         regions: &[BufferTextureCopy],
     ) {
-        let src = src.expect_downcast_ref();
-        let dst = dst.expect_downcast_ref();
-        unsafe {
-            C::copy_buffer_to_texture(self, src, dst, regions.iter().cloned());
-        }
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let src = src.expect_downcast_ref();
+            let dst = dst.expect_downcast_ref();
+            unsafe {
+                C::copy_buffer_to_texture(self, src, dst, regions.iter().cloned());
+            }
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::OTHER, t1253);
+        r1253
     }
 
     unsafe fn copy_texture_to_buffer(
@@ -389,11 +455,19 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
         dst: &dyn DynBuffer,
         regions: &[BufferTextureCopy],
     ) {
-        let src = src.expect_downcast_ref();
-        let dst = dst.expect_downcast_ref();
-        unsafe {
-            C::copy_texture_to_buffer(self, src, src_usage, dst, regions.iter().cloned());
-        }
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let src = src.expect_downcast_ref();
+            let dst = dst.expect_downcast_ref();
+            unsafe {
+                C::copy_texture_to_buffer(self, src, src_usage, dst, regions.iter().cloned());
+            }
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::OTHER, t1253);
+        r1253
     }
 
     unsafe fn set_bind_group(
@@ -403,9 +477,19 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
         group: &dyn DynBindGroup,
         dynamic_offsets: &[wgt::DynamicOffset],
     ) {
-        let layout = layout.expect_downcast_ref();
-        let group = group.expect_downcast_ref();
-        unsafe { C::set_bind_group(self, layout, index, group, dynamic_offsets) };
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let layout = layout.expect_downcast_ref();
+            let group = group.expect_downcast_ref();
+            unsafe { C::set_bind_group(self, layout, index, group, dynamic_offsets) };
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::BIND, t1253);
+        #[cfg(dx12)]
+        crate::timing1253::count(crate::timing1253::N_BINDS, 1);
+        r1253
     }
 
     unsafe fn set_immediates(
@@ -414,46 +498,110 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
         offset_bytes: u32,
         data: &[u32],
     ) {
-        let layout = layout.expect_downcast_ref();
-        unsafe { C::set_immediates(self, layout, offset_bytes, data) };
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let layout = layout.expect_downcast_ref();
+            unsafe { C::set_immediates(self, layout, offset_bytes, data) };
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::OTHER, t1253);
+        r1253
     }
 
     unsafe fn insert_debug_marker(&mut self, label: &str) {
-        unsafe {
-            C::insert_debug_marker(self, label);
-        }
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            unsafe {
+                C::insert_debug_marker(self, label);
+            }
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::OTHER, t1253);
+        r1253
     }
 
     unsafe fn begin_debug_marker(&mut self, group_label: &str) {
-        unsafe {
-            C::begin_debug_marker(self, group_label);
-        }
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            unsafe {
+                C::begin_debug_marker(self, group_label);
+            }
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::OTHER, t1253);
+        r1253
     }
 
     unsafe fn end_debug_marker(&mut self) {
-        unsafe {
-            C::end_debug_marker(self);
-        }
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            unsafe {
+                C::end_debug_marker(self);
+            }
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::OTHER, t1253);
+        r1253
     }
 
     unsafe fn begin_query(&mut self, set: &dyn DynQuerySet, index: u32) {
-        let set = set.expect_downcast_ref();
-        unsafe { C::begin_query(self, set, index) };
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let set = set.expect_downcast_ref();
+            unsafe { C::begin_query(self, set, index) };
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::OTHER, t1253);
+        r1253
     }
 
     unsafe fn end_query(&mut self, set: &dyn DynQuerySet, index: u32) {
-        let set = set.expect_downcast_ref();
-        unsafe { C::end_query(self, set, index) };
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let set = set.expect_downcast_ref();
+            unsafe { C::end_query(self, set, index) };
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::OTHER, t1253);
+        r1253
     }
 
     unsafe fn write_timestamp(&mut self, set: &dyn DynQuerySet, index: u32) {
-        let set = set.expect_downcast_ref();
-        unsafe { C::write_timestamp(self, set, index) };
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let set = set.expect_downcast_ref();
+            unsafe { C::write_timestamp(self, set, index) };
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::OTHER, t1253);
+        r1253
     }
 
     unsafe fn reset_queries(&mut self, set: &dyn DynQuerySet, range: Range<u32>) {
-        let set = set.expect_downcast_ref();
-        unsafe { C::reset_queries(self, set, range) };
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let set = set.expect_downcast_ref();
+            unsafe { C::reset_queries(self, set, range) };
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::OTHER, t1253);
+        r1253
     }
 
     unsafe fn copy_query_results(
@@ -464,73 +612,129 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
         offset: wgt::BufferAddress,
         stride: wgt::BufferSize,
     ) {
-        let set = set.expect_downcast_ref();
-        let buffer = buffer.expect_downcast_ref();
-        unsafe { C::copy_query_results(self, set, range, buffer, offset, stride) };
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let set = set.expect_downcast_ref();
+            let buffer = buffer.expect_downcast_ref();
+            unsafe { C::copy_query_results(self, set, range, buffer, offset, stride) };
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::OTHER, t1253);
+        r1253
     }
 
     unsafe fn begin_render_pass(
         &mut self,
         desc: &RenderPassDescriptor<dyn DynQuerySet, dyn DynTextureView>,
     ) -> Result<(), DeviceError> {
-        let color_attachments = desc
-            .color_attachments
-            .iter()
-            .map(|attachment| {
-                attachment
-                    .as_ref()
-                    .map(|attachment| attachment.expect_downcast())
-            })
-            .collect::<Vec<_>>();
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let color_attachments = desc
+                .color_attachments
+                .iter()
+                .map(|attachment| {
+                    attachment
+                        .as_ref()
+                        .map(|attachment| attachment.expect_downcast())
+                })
+                .collect::<Vec<_>>();
 
-        let desc: RenderPassDescriptor<<C::A as Api>::QuerySet, <C::A as Api>::TextureView> =
-            RenderPassDescriptor {
-                label: desc.label,
-                extent: desc.extent,
-                sample_count: desc.sample_count,
-                color_attachments: &color_attachments,
-                depth_stencil_attachment: desc
-                    .depth_stencil_attachment
-                    .as_ref()
-                    .map(|ds| ds.expect_downcast()),
-                multiview_mask: desc.multiview_mask,
-                timestamp_writes: desc
-                    .timestamp_writes
-                    .as_ref()
-                    .map(|writes| writes.expect_downcast()),
-                occlusion_query_set: desc
-                    .occlusion_query_set
-                    .map(|set| set.expect_downcast_ref()),
-            };
-        unsafe { C::begin_render_pass(self, &desc) }
+            let desc: RenderPassDescriptor<<C::A as Api>::QuerySet, <C::A as Api>::TextureView> =
+                RenderPassDescriptor {
+                    label: desc.label,
+                    extent: desc.extent,
+                    sample_count: desc.sample_count,
+                    color_attachments: &color_attachments,
+                    depth_stencil_attachment: desc
+                        .depth_stencil_attachment
+                        .as_ref()
+                        .map(|ds| ds.expect_downcast()),
+                    multiview_mask: desc.multiview_mask,
+                    timestamp_writes: desc
+                        .timestamp_writes
+                        .as_ref()
+                        .map(|writes| writes.expect_downcast()),
+                    occlusion_query_set: desc
+                        .occlusion_query_set
+                        .map(|set| set.expect_downcast_ref()),
+                };
+            unsafe { C::begin_render_pass(self, &desc) }
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::PASS, t1253);
+        r1253
     }
 
     unsafe fn end_render_pass(&mut self) {
-        unsafe {
-            C::end_render_pass(self);
-        }
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            unsafe {
+                C::end_render_pass(self);
+            }
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::PASS, t1253);
+        r1253
     }
 
     unsafe fn set_viewport(&mut self, rect: &Rect<f32>, depth_range: Range<f32>) {
-        unsafe {
-            C::set_viewport(self, rect, depth_range);
-        }
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            unsafe {
+                C::set_viewport(self, rect, depth_range);
+            }
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::OTHER, t1253);
+        r1253
     }
 
     unsafe fn set_scissor_rect(&mut self, rect: &Rect<u32>) {
-        unsafe {
-            C::set_scissor_rect(self, rect);
-        }
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            unsafe {
+                C::set_scissor_rect(self, rect);
+            }
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::OTHER, t1253);
+        r1253
     }
 
     unsafe fn set_stencil_reference(&mut self, value: u32) {
-        unsafe {
-            C::set_stencil_reference(self, value);
-        }
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            unsafe {
+                C::set_stencil_reference(self, value);
+            }
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::OTHER, t1253);
+        r1253
     }
 
     unsafe fn set_blend_constants(&mut self, color: &[f32; 4]) {
-        unsafe { C::set_blend_constants(self, color) };
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            unsafe { C::set_blend_constants(self, color) };
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::OTHER, t1253);
+        r1253
     }
 
     unsafe fn draw(
@@ -540,15 +744,25 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
         first_instance: u32,
         instance_count: u32,
     ) {
-        unsafe {
-            C::draw(
-                self,
-                first_vertex,
-                vertex_count,
-                first_instance,
-                instance_count,
-            )
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            unsafe {
+                C::draw(
+                    self,
+                    first_vertex,
+                    vertex_count,
+                    first_instance,
+                    instance_count,
+                )
+            };
         };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::DRAW, t1253);
+        #[cfg(dx12)]
+        crate::timing1253::count(crate::timing1253::N_DRAWS, 1);
+        r1253
     }
 
     unsafe fn draw_indexed(
@@ -559,16 +773,26 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
         first_instance: u32,
         instance_count: u32,
     ) {
-        unsafe {
-            C::draw_indexed(
-                self,
-                first_index,
-                index_count,
-                base_vertex,
-                first_instance,
-                instance_count,
-            )
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            unsafe {
+                C::draw_indexed(
+                    self,
+                    first_index,
+                    index_count,
+                    base_vertex,
+                    first_instance,
+                    instance_count,
+                )
+            };
         };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::DRAW, t1253);
+        #[cfg(dx12)]
+        crate::timing1253::count(crate::timing1253::N_DRAWS, 1);
+        r1253
     }
 
     unsafe fn draw_mesh_tasks(
@@ -586,8 +810,18 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
         offset: wgt::BufferAddress,
         draw_count: u32,
     ) {
-        let buffer = buffer.expect_downcast_ref();
-        unsafe { C::draw_indirect(self, buffer, offset, draw_count) };
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let buffer = buffer.expect_downcast_ref();
+            unsafe { C::draw_indirect(self, buffer, offset, draw_count) };
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::DRAW, t1253);
+        #[cfg(dx12)]
+        crate::timing1253::count(crate::timing1253::N_DRAWS, 1);
+        r1253
     }
 
     unsafe fn draw_indexed_indirect(
@@ -596,8 +830,18 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
         offset: wgt::BufferAddress,
         draw_count: u32,
     ) {
-        let buffer = buffer.expect_downcast_ref();
-        unsafe { C::draw_indexed_indirect(self, buffer, offset, draw_count) };
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let buffer = buffer.expect_downcast_ref();
+            unsafe { C::draw_indexed_indirect(self, buffer, offset, draw_count) };
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::DRAW, t1253);
+        #[cfg(dx12)]
+        crate::timing1253::count(crate::timing1253::N_DRAWS, 1);
+        r1253
     }
 
     unsafe fn draw_mesh_tasks_indirect(
@@ -618,11 +862,19 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
         count_offset: wgt::BufferAddress,
         max_count: u32,
     ) {
-        let buffer = buffer.expect_downcast_ref();
-        let count_buffer = count_buffer.expect_downcast_ref();
-        unsafe {
-            C::draw_indirect_count(self, buffer, offset, count_buffer, count_offset, max_count)
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let buffer = buffer.expect_downcast_ref();
+            let count_buffer = count_buffer.expect_downcast_ref();
+            unsafe {
+                C::draw_indirect_count(self, buffer, offset, count_buffer, count_offset, max_count)
+            };
         };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::DRAW, t1253);
+        r1253
     }
 
     unsafe fn draw_indexed_indirect_count(
@@ -633,18 +885,26 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
         count_offset: wgt::BufferAddress,
         max_count: u32,
     ) {
-        let buffer = buffer.expect_downcast_ref();
-        let count_buffer = count_buffer.expect_downcast_ref();
-        unsafe {
-            C::draw_indexed_indirect_count(
-                self,
-                buffer,
-                offset,
-                count_buffer,
-                count_offset,
-                max_count,
-            )
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let buffer = buffer.expect_downcast_ref();
+            let count_buffer = count_buffer.expect_downcast_ref();
+            unsafe {
+                C::draw_indexed_indirect_count(
+                    self,
+                    buffer,
+                    offset,
+                    count_buffer,
+                    count_offset,
+                    max_count,
+                )
+            };
         };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::DRAW, t1253);
+        r1253
     }
 
     unsafe fn draw_mesh_tasks_indirect_count(
@@ -674,27 +934,59 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
     }
 
     unsafe fn begin_compute_pass(&mut self, desc: &ComputePassDescriptor<dyn DynQuerySet>) {
-        let desc = ComputePassDescriptor {
-            label: desc.label,
-            timestamp_writes: desc
-                .timestamp_writes
-                .as_ref()
-                .map(|writes| writes.expect_downcast()),
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let desc = ComputePassDescriptor {
+                label: desc.label,
+                timestamp_writes: desc
+                    .timestamp_writes
+                    .as_ref()
+                    .map(|writes| writes.expect_downcast()),
+            };
+            unsafe { C::begin_compute_pass(self, &desc) };
         };
-        unsafe { C::begin_compute_pass(self, &desc) };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::PASS, t1253);
+        r1253
     }
 
     unsafe fn end_compute_pass(&mut self) {
-        unsafe { C::end_compute_pass(self) };
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            unsafe { C::end_compute_pass(self) };
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::PASS, t1253);
+        r1253
     }
 
     unsafe fn set_compute_pipeline(&mut self, pipeline: &dyn DynComputePipeline) {
-        let pipeline = pipeline.expect_downcast_ref();
-        unsafe { C::set_compute_pipeline(self, pipeline) };
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let pipeline = pipeline.expect_downcast_ref();
+            unsafe { C::set_compute_pipeline(self, pipeline) };
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::PIPELINE, t1253);
+        r1253
     }
 
     unsafe fn dispatch_workgroups(&mut self, count: [u32; 3]) {
-        unsafe { C::dispatch_workgroups(self, count) };
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            unsafe { C::dispatch_workgroups(self, count) };
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::OTHER, t1253);
+        r1253
     }
 
     unsafe fn dispatch_workgroups_indirect(
@@ -702,13 +994,31 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
         buffer: &dyn DynBuffer,
         offset: wgt::BufferAddress,
     ) {
-        let buffer = buffer.expect_downcast_ref();
-        unsafe { C::dispatch_workgroups_indirect(self, buffer, offset) };
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let buffer = buffer.expect_downcast_ref();
+            unsafe { C::dispatch_workgroups_indirect(self, buffer, offset) };
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::OTHER, t1253);
+        r1253
     }
 
     unsafe fn set_render_pipeline(&mut self, pipeline: &dyn DynRenderPipeline) {
-        let pipeline = pipeline.expect_downcast_ref();
-        unsafe { C::set_render_pipeline(self, pipeline) };
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let pipeline = pipeline.expect_downcast_ref();
+            unsafe { C::set_render_pipeline(self, pipeline) };
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::PIPELINE, t1253);
+        #[cfg(dx12)]
+        crate::timing1253::count(crate::timing1253::N_PIPELINES, 1);
+        r1253
     }
 
     unsafe fn set_index_buffer<'a>(
@@ -716,8 +1026,18 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
         binding: BufferBinding<'a, dyn DynBuffer, wgt::BufferAddress>,
         format: wgt::IndexFormat,
     ) {
-        let binding = binding.expect_downcast();
-        unsafe { self.set_index_buffer(binding, format) };
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let binding = binding.expect_downcast();
+            unsafe { self.set_index_buffer(binding, format) };
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::BUFFERS, t1253);
+        #[cfg(dx12)]
+        crate::timing1253::count(crate::timing1253::N_BUFFERS, 1);
+        r1253
     }
 
     unsafe fn set_vertex_buffer<'a>(
@@ -725,8 +1045,18 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
         index: u32,
         binding: BufferBinding<'a, dyn DynBuffer, wgt::BufferAddress>,
     ) {
-        let binding = binding.expect_downcast();
-        unsafe { self.set_vertex_buffer(index, binding) };
+        #[cfg(dx12)]
+        let t1253 = crate::timing1253::begin(); // d2r bundles1253 (diagnostic timing)
+        #[allow(clippy::let_unit_value)]
+        let r1253 = {
+            let binding = binding.expect_downcast();
+            unsafe { self.set_vertex_buffer(index, binding) };
+        };
+        #[cfg(dx12)]
+        crate::timing1253::end(crate::timing1253::BUFFERS, t1253);
+        #[cfg(dx12)]
+        crate::timing1253::count(crate::timing1253::N_BUFFERS, 1);
+        r1253
     }
 
     unsafe fn begin_ray_tracing_pass(&mut self, desc: &RayTracingPassDescriptor) {

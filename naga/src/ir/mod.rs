@@ -2536,6 +2536,60 @@ pub struct FunctionResult {
     pub binding: Option<Binding>,
 }
 
+/// Restrictions on optimizations of one arithmetic expression result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serialize", derive(Serialize))]
+#[cfg_attr(feature = "deserialize", derive(Deserialize))]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+pub enum ArithmeticControl {
+    /// The operation must not contract with another operation or reassociate.
+    ///
+    /// This applies only to the decorated producer, not recursively to its
+    /// operands or consumers. It does not specify a rounding mode, denormal
+    /// handling, or the internal evaluation order of a dot product.
+    NoContraction,
+    /// Revision 1 transport permissions for exactly scalar-f32 Math(Exp2).
+    /// Withhold all FPFastMathMode permissions (including reassociation,
+    /// contraction, reciprocal/transform and NaN/Inf/signed-zero assumptions)
+    /// on this producer. DXC lowers it to an isolated precise Exp2 intrinsic.
+    /// Mutually exclusive with NoContraction via this single tagged map value.
+    /// Does not recursively control arguments/consumers, guarantee numerical
+    /// accuracy/flush behavior, or establish D3D source provenance. The caller
+    /// must qualify those separately, including the protected consumer graph.
+    Exp2F32NoRefactoringV1,
+    /// Revision 1 transport permissions for exactly Math(Floor) whose
+    /// argument and result are the same f32 scalar or f32 vector type
+    /// (D3D `round_ni`). Withhold all FPFastMathMode permissions (including
+    /// reassociation, contraction, reciprocal/transform and NaN/Inf/signed-zero
+    /// assumptions) on this producer; HLSL isolates it as a precise floor.
+    /// Mutually exclusive with the other controls via this single tagged map
+    /// value. Does not specify denormal flushing (D3D `round_ni` maps a
+    /// denormal input to a sign-preserving zero), does not recursively control
+    /// arguments/consumers and establishes no D3D source provenance.
+    FloorF32NoRefactoringV1,
+    /// Revision 1 transport permissions for exactly Binary(Less) whose two
+    /// operands are the same f32 scalar or f32 vector type and whose result is
+    /// the bool scalar/vector of that size (D3D `lt`). Withhold all
+    /// FPFastMathMode permissions (NotNaN/NotInf/NSZ assumptions,
+    /// reassociation, transform) on this comparison: the ordered `<` must
+    /// stay false for NaN and must not be inverted or refactored. HLSL
+    /// isolates it in a non-inlined helper. Does not flush denormals itself:
+    /// the D3D lowering flushes both operands explicitly before the compare.
+    /// Establishes no D3D source provenance and controls no other expression.
+    LessF32NoRefactoringV1,
+    /// map-foliage865c: revision 1 strict transport (FPFastMathMode None) for exactly
+    /// Math(Sin | Cos | InverseSqrt) on one f32 scalar/vector type, or Binary(Divide) on one f32
+    /// type: the precise D3D `sincos`, `rsq` and `div` whose accuracy is a documented tolerance.
+    /// HLSL isolates each in a non-inlined precise helper. Specifies no accuracy, no denormal or
+    /// special-value behaviour (the D3D lowering selects those in integer operations), and no
+    /// source provenance; admission is a separate measured tolerance gate.
+    ToleranceF32NoRefactoringV1,
+    /// map-foliage865d (carrier rule R4): strict transport (FPFastMathMode None) for exactly
+    /// Binary(Add) on one f32 scalar/vector type: the producer of a precise D3D `add_sat`, whose
+    /// saturate (NaN -> 0) needs NaN/Inf-exact addition; an exception to the R2 0x7 form.
+    AddF32StrictV1,
+}
+
 /// A function defined in the module.
 #[derive(Debug, Default, Clone)]
 #[cfg_attr(feature = "serialize", derive(Serialize))]
@@ -2581,6 +2635,17 @@ pub struct Function {
     pub expressions: Arena<Expression>,
     /// Map of expressions that have associated variable names
     pub named_expressions: NamedExpressions,
+    /// Optimization restrictions attached to producing arithmetic expressions.
+    ///
+    /// Controls are supported on scalar or equal-shaped vector addition,
+    /// subtraction, and multiplication, and on floating-point dot products.
+    /// Backends must reject controls they cannot preserve. These entries do not
+    /// keep otherwise unused expressions alive during compaction.
+    /// Controlled expressions and their consumers are runtime expressions: they
+    /// cannot be used as constant-or-override local variable initializers. Use
+    /// an emitted expression and a store for runtime initialization instead.
+    #[cfg_attr(feature = "deserialize", serde(default))]
+    pub expression_controls: FastIndexMap<Handle<Expression>, ArithmeticControl>,
     /// Block of instructions comprising the body of the function.
     pub body: Block,
     /// The leaf of all diagnostic filter rules tree (stored in [`Module::diagnostic_filters`])

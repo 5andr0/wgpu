@@ -650,6 +650,13 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                         };
                     }
 
+                    self.record_sample_selection648(
+                        ctx,
+                        result_id,
+                        result_type_id,
+                        base_id,
+                        lexp.handle,
+                    );
                     self.lookup_expression.insert(
                         result_id,
                         LookupExpression {
@@ -780,6 +787,21 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                     let base_handle = get_expr_handle!(pointer_id, base_expr);
                     let value_expr = self.lookup_expression.lookup(value_id)?;
                     let value_handle = get_expr_handle!(value_id, value_expr);
+                    if self.correspondence.is_some() {
+                        self.flow_imports.push(super::PendingFlow {
+                            function_id: ctx.function_id,
+                            kind: super::PendingFlowKind::Store {
+                                ids: [pointer_id, value_id],
+                                handles: [base_handle, value_handle],
+                            },
+                            direct: base_handle == base_expr.handle
+                                && value_handle == value_expr.handle,
+                            expected: vec![
+                                (base_handle, ctx.expressions[base_handle].clone()),
+                                (value_handle, ctx.expressions[value_handle].clone()),
+                            ],
+                        });
+                    }
 
                     block.extend(emitter.finish(ctx.expressions));
                     block.push(
@@ -1087,10 +1109,13 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                         arg2: None,
                         arg3: None,
                     };
+                    let handle = ctx.expressions.append(expr, span);
+                    self.register_arithmetic_control(ctx, result_id, handle)?;
+                    self.record_import(ctx, result_id, result_type_id, handle, [left_id, right_id]);
                     self.lookup_expression.insert(
                         result_id,
                         LookupExpression {
-                            handle: ctx.expressions.append(expr, span),
+                            handle,
                             type_id: result_type_id,
                             block_id,
                         },
@@ -1628,10 +1653,17 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                             target: scalar,
                         }
                     };
+                    let handle = ctx.expressions.append(expr, span);
+                    if inst.op == Op::Bitcast {
+                        // Verify strict bitcast adjacency after all consumers are known.
+                        let strict = self.pending_exp2.remove(&result_id);
+                        self.bitcasts865
+                            .push((ctx.function_id, result_id, handle, strict));
+                    }
                     self.lookup_expression.insert(
                         result_id,
                         LookupExpression {
-                            handle: ctx.expressions.append(expr, span),
+                            handle,
                             type_id: result_type_id,
                             block_id,
                         },
@@ -1645,10 +1677,15 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                     let func_id = self.next()?;
 
                     let mut arguments = Vec::with_capacity(inst.wc as usize - 4);
+                    let mut argument_ids = Vec::new();
+                    let mut direct_arguments = true;
                     for _ in 0..arguments.capacity() {
                         let arg_id = self.next()?;
                         let lexp = self.lookup_expression.lookup(arg_id)?;
-                        arguments.push(get_expr_handle!(arg_id, lexp));
+                        let h = get_expr_handle!(arg_id, lexp);
+                        direct_arguments &= h == lexp.handle;
+                        argument_ids.push(arg_id);
+                        arguments.push(h);
                     }
 
                     block.extend(emitter.finish(ctx.expressions));
@@ -1672,6 +1709,26 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                         );
                         Some(expr_handle)
                     };
+                    if self.correspondence.is_some() && arguments.len() == 2 {
+                        if let Some(result) = result {
+                            let handles = [arguments[0], arguments[1]];
+                            self.flow_imports.push(super::PendingFlow {
+                                function_id: ctx.function_id,
+                                kind: super::PendingFlowKind::BinaryCall {
+                                    callee_id: func_id,
+                                    result_id,
+                                    result,
+                                    ids: [argument_ids[0], argument_ids[1]],
+                                    handles,
+                                },
+                                direct: direct_arguments,
+                                expected: handles
+                                    .iter()
+                                    .map(|h| (*h, ctx.expressions[*h].clone()))
+                                    .collect(),
+                            });
+                        }
+                    }
                     block.push(
                         crate::Statement::Call {
                             function,
@@ -1781,10 +1838,10 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
 
                         let arg_count = fun.argument_count();
                         inst.expect(base_wc + arg_count as u16)?;
+                        let input_id = self.next()?;
                         let arg = {
-                            let arg_id = self.next()?;
-                            let lexp = self.lookup_expression.lookup(arg_id)?;
-                            get_expr_handle!(arg_id, lexp)
+                            let lexp = self.lookup_expression.lookup(input_id)?;
+                            get_expr_handle!(input_id, lexp)
                         };
                         let arg1 = if arg_count > 1 {
                             let arg_id = self.next()?;
@@ -1815,10 +1872,86 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                             arg2,
                             arg3,
                         };
+                        let handle = ctx.expressions.append(expr, span);
+                        self.register_arithmetic_control(ctx, result_id, handle)?;
+                        if self.pending_exp2.remove(&result_id) {
+                            let input_type = self.lookup_expression.lookup(input_id)?.type_id;
+                            let inner = |id| {
+                                self.lookup_type
+                                    .get(&id)
+                                    .map(|ty| &ctx.module.types[ty.handle].inner)
+                                    .ok_or(Error::UnsupportedExp2Control(result_id))
+                            };
+                            let input = inner(input_type)?;
+                            let output = inner(result_type_id)?;
+                            if input != output
+                                || !matches!(
+                                    input,
+                                    crate::TypeInner::Scalar(crate::Scalar::F32)
+                                        | crate::TypeInner::Vector {
+                                            scalar: crate::Scalar::F32,
+                                            ..
+                                        }
+                                )
+                            {
+                                return Err(Error::UnsupportedExp2Control(result_id));
+                            }
+                            let control = match fun {
+                                Mf::Exp2 if matches!(input, crate::TypeInner::Scalar(_)) => {
+                                    crate::ArithmeticControl::Exp2F32NoRefactoringV1
+                                }
+                                Mf::Floor => crate::ArithmeticControl::FloorF32NoRefactoringV1,
+                                Mf::Sin | Mf::Cos | Mf::InverseSqrt => {
+                                    crate::ArithmeticControl::ToleranceF32NoRefactoringV1
+                                }
+                                _ => return Err(Error::UnsupportedExp2Control(result_id)),
+                            };
+                            ctx.expression_controls.insert(handle, control);
+                        }
+                        if self.correspondence.is_some() {
+                            match fun {
+                                Mf::Sin | Mf::Cos | Mf::InverseSqrt => {
+                                    self.tolerance_imports865.push(super::PendingTolerance865 {
+                                        function_id: ctx.function_id,
+                                        result_id,
+                                        type_id: result_type_id,
+                                        kind: inst_id,
+                                        producer: handle,
+                                        expected: ctx.expressions[handle].clone(),
+                                        arguments: vec![(input_id, arg)],
+                                        direct: self.lookup_expression.lookup(input_id)?.handle
+                                            == arg,
+                                        control: ctx.expression_controls.get(&handle).copied(),
+                                    });
+                                }
+                                Mf::Floor | Mf::Exp2 => {
+                                    let pending = super::PendingExp2 {
+                                        function_id: ctx.function_id,
+                                        result_id,
+                                        type_id: result_type_id,
+                                        set_id,
+                                        instruction: inst_id,
+                                        producer: handle,
+                                        expected: ctx.expressions[handle].clone(),
+                                        argument: arg,
+                                        input_id,
+                                        direct: self.lookup_expression.lookup(input_id)?.handle
+                                            == arg,
+                                        control: ctx.expression_controls.get(&handle).copied(),
+                                    };
+                                    if fun == Mf::Floor {
+                                        self.floor_imports.push(pending);
+                                    } else {
+                                        self.exp2_imports.push(pending);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         self.lookup_expression.insert(
                             result_id,
                             LookupExpression {
-                                handle: ctx.expressions.append(expr, span),
+                                handle,
                                 type_id: result_type_id,
                                 block_id,
                             },
@@ -1906,6 +2039,65 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                     inst.expect(5)?;
                     let operator = map_binary_operator(inst.op)?;
                     parse_expr_op!(operator, BINARY)?;
+                    // map-foliage865: FPFastMathMode None is admitted only on OpFOrdLessThan
+                    // over one f32 scalar/vector type with the matching bool result.
+                    let Some((result_id, type_id, handle, ids)) = self.last_binary865.take() else {
+                        return Err(Error::UnsupportedExp2Control(0));
+                    };
+                    let crate::Expression::Binary { left, right, .. } = ctx.expressions[handle]
+                    else {
+                        return Err(Error::UnsupportedExp2Control(result_id));
+                    };
+                    if self.pending_exp2.remove(&result_id) {
+                        let inner = |id| {
+                            self.lookup_type
+                                .get(&id)
+                                .map(|t| ctx.module.types[t.handle].inner.clone())
+                        };
+                        let l = inner(self.lookup_expression.lookup(ids[0])?.type_id);
+                        let r = inner(self.lookup_expression.lookup(ids[1])?.type_id);
+                        let shaped = l == r
+                            && match (l.clone(), inner(type_id)) {
+                                (
+                                    Some(crate::TypeInner::Scalar(crate::Scalar::F32)),
+                                    Some(crate::TypeInner::Scalar(crate::Scalar::BOOL)),
+                                ) => true,
+                                (
+                                    Some(crate::TypeInner::Vector {
+                                        size,
+                                        scalar: crate::Scalar::F32,
+                                    }),
+                                    Some(crate::TypeInner::Vector {
+                                        size: s,
+                                        scalar: crate::Scalar::BOOL,
+                                    }),
+                                ) => size == s,
+                                _ => false,
+                            };
+                        if inst.op != Op::FOrdLessThan || !shaped {
+                            return Err(Error::UnsupportedExp2Control(result_id));
+                        }
+                        ctx.expression_controls
+                            .insert(handle, crate::ArithmeticControl::LessF32NoRefactoringV1);
+                    }
+                    if !matches!(inst.op, Op::LogicalEqual | Op::LogicalNotEqual)
+                        && self.correspondence.is_some()
+                    {
+                        let direct = self.lookup_expression.lookup(ids[0])?.handle == left
+                            && self.lookup_expression.lookup(ids[1])?.handle == right;
+                        self.compare_imports865.push(super::PendingCompare865 {
+                            function_id: self.correspondence_function,
+                            result_id,
+                            type_id,
+                            opcode: inst.op as u32,
+                            producer: handle,
+                            expected: ctx.expressions[handle].clone(),
+                            arguments: [left, right],
+                            ids,
+                            direct,
+                            control: ctx.expression_controls.get(&handle).copied(),
+                        });
+                    }
                 }
                 Op::Any | Op::All | Op::IsNan | Op::IsInf | Op::IsFinite | Op::IsNormal => {
                     inst.expect(4)?;
@@ -1996,11 +2188,20 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                 Op::BranchConditional => {
                     inst.expect_at_least(4)?;
 
-                    let condition = {
-                        let condition_id = self.next()?;
-                        let lexp = self.lookup_expression.lookup(condition_id)?;
-                        get_expr_handle!(condition_id, lexp)
-                    };
+                    let condition_id = self.next()?;
+                    let condition_lexp = self.lookup_expression.lookup(condition_id)?;
+                    let condition = get_expr_handle!(condition_id, condition_lexp);
+                    if self.correspondence.is_some() {
+                        self.flow_imports.push(super::PendingFlow {
+                            function_id: ctx.function_id,
+                            kind: super::PendingFlowKind::Selection {
+                                id: condition_id,
+                                condition,
+                            },
+                            direct: condition == condition_lexp.handle,
+                            expected: vec![(condition, ctx.expressions[condition].clone())],
+                        });
+                    }
 
                     // HACK(eddyb) Naga doesn't seem to have this helper,
                     // so it's declared on the fly here for convenience.

@@ -515,6 +515,7 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
             0
         };
 
+        let mut lod_id648 = None;
         let mut level = crate::SampleLevel::Auto;
         let mut offset = None;
         while image_ops != 0 {
@@ -530,6 +531,7 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
                 }
                 spirv::ImageOperands::LOD => {
                     let lod_expr = self.next()?;
+                    lod_id648 = Some(lod_expr);
                     let lod_lexp = self.lookup_expression.lookup(lod_expr)?;
                     let lod_handle =
                         self.get_expr_handle(lod_expr, lod_lexp, ctx, emitter, block, body_idx);
@@ -816,6 +818,16 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
         } else {
             image_sample_handle
         };
+        if let Some(lod_id) = lod_id648 {
+            self.record_sample648(
+                ctx,
+                result_id,
+                result_type_id,
+                handle,
+                coordinate_id,
+                lod_id,
+            );
+        }
         self.lookup_expression.insert(
             result_id,
             LookupExpression {

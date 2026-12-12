@@ -33,6 +33,7 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
 
         let result_type_id = self.next()?;
         let fun_id = self.next()?;
+        self.correspondence_function = fun_id;
         let _fun_control = self.next()?;
         let fun_type_id = self.next()?;
 
@@ -60,6 +61,7 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
                     &module.overrides,
                 ),
                 named_expressions: crate::NamedExpressions::default(),
+                expression_controls: Default::default(),
                 body: crate::Block::new(),
                 diagnostic_filter_leaf: None,
             }
@@ -129,6 +131,7 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
             module,
             function_id: fun_id,
             expressions: &mut fun.expressions,
+            expression_controls: &mut fun.expression_controls,
             local_arena: &mut fun.local_variables,
             arguments: &fun.arguments,
             parameter_sampling: &mut parameters_sampling,
@@ -201,6 +204,9 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
         //
         // Note that get_expr_handle also contributes slightly odd entries to this table,
         // to get the spill.
+        if self.correspondence.is_some() && !block_ctx.phis.is_empty() {
+            self.flow_adapted_functions.push(fun_id);
+        }
         for phi in block_ctx.phis.iter() {
             // Get a pointer to the local variable for the phi's value.
             let phi_pointer: Handle<crate::Expression> = block_ctx.expressions.append(
@@ -331,6 +337,7 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
             local_variables: Arena::new(),
             expressions: Arena::new(),
             named_expressions: crate::NamedExpressions::default(),
+            expression_controls: Default::default(),
             body: crate::Block::new(),
             diagnostic_filter_leaf: None,
         };

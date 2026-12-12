@@ -631,14 +631,12 @@ pub(super) fn encode_compute_pass(
     // We automatically keep extending command buffers over time, and because
     // we want to insert a command buffer _before_ what we're about to record,
     // we need to make sure to close the previous one.
-    parent_state
+    // d2r bundles1253 cut 6: on D3D12 the open list stays open (parked) for the pass's barriers.
+    let tail1253 = parent_state
         .raw_encoder
-        .close_if_open()
+        .open_pass_tail1253(base.label.as_deref())
         .map_pass_err(pass_scope)?;
-    let raw_encoder = parent_state
-        .raw_encoder
-        .open_pass(base.label.as_deref())
-        .map_pass_err(pass_scope)?;
+    let raw_encoder: &mut dyn hal::DynCommandEncoder = parent_state.raw_encoder.raw.as_mut();
 
     let mut debug_scope_depth = 0;
 
@@ -873,6 +871,31 @@ pub(super) fn encode_compute_pass(
         intermediate_trackers,
         ..
     } = state;
+
+    // d2r bundles1253 cut 6: without discarded-surface fixups the barriers go to the parked list,
+    // and the pass list stays open.
+    if tail1253 && pending_discard_init_fixups.is_empty() {
+        let tracker = &mut *parent_state.tracker;
+        let snatch_guard = parent_state.snatch_guard;
+        parent_state
+            .raw_encoder
+            .finish_pass_tail1253(|transit| {
+                CommandEncoder::insert_barriers_from_tracker(
+                    transit,
+                    tracker,
+                    &intermediate_trackers,
+                    snatch_guard,
+                )
+            })
+            .map_pass_err(pass_scope)?;
+        return Ok(());
+    }
+    if tail1253 {
+        parent_state
+            .raw_encoder
+            .close_parked1253()
+            .map_pass_err(pass_scope)?;
+    }
 
     // Stop the current command encoder.
     parent_state.raw_encoder.close().map_pass_err(pass_scope)?;

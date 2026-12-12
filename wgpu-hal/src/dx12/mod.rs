@@ -78,15 +78,20 @@ Otherwise, we pass a range corresponding only to the current bind group.
 )]
 
 mod adapter;
+/// d2r bundles1253 (local authored patch): D3D12 native bundles for wgpu render bundles.
+mod bundle1253;
 mod command;
 mod conv;
 mod descriptor;
 mod device;
 mod instance;
+mod passlog1253; // d2r bundles1253: one-frame command log (diagnostic)
 mod pipeline_desc;
 mod sampler;
 mod shader_compilation;
 mod suballocation;
+/// d2r bundles1253 cut 6 (local authored patch): one D3D12 command list per pass.
+mod tail1253;
 mod view;
 
 pub use instance::Dx12AdapterOptions;
@@ -112,6 +117,11 @@ use windows::{
     },
 };
 
+pub use self::bundle1253::{
+    native_allowed1253, set_native_allowed1253, stats1253, NativeBundle1253,
+};
+pub use self::passlog1253::{passlog_arm1253, passlog_take1253};
+pub use self::tail1253::{pass_tail_enabled1253, set_pass_tail_off1253};
 use crate::auxil::{
     self,
     dxgi::{
@@ -477,6 +487,8 @@ pub struct Device {
     shader_cache: Mutex<ShaderCache>,
     counters: Arc<wgt::HalCounters>,
     limits: wgt::Limits,
+    sampler_index_share: bool,
+    sampler_index_cache: Mutex<SamplerIndexCache>,
 }
 
 impl Drop for Device {
@@ -695,6 +707,12 @@ pub struct CommandEncoder {
     end_of_pass_timer_query: Option<(Direct3D12::ID3D12QueryHeap, u32)>,
 
     counters: Arc<wgt::HalCounters>,
+
+    /// d2r bundles1253 cut 6: the parked list and the second allocator (see `tail1253`).
+    tail1253: tail1253::Tail,
+
+    /// d2r bundles1253: notes of the current list while the command log records (`passlog1253`).
+    log1253: Vec<String>,
 }
 
 unsafe impl Send for CommandEncoder {}
@@ -712,6 +730,8 @@ impl fmt::Debug for CommandEncoder {
 #[derive(Debug)]
 pub struct CommandBuffer {
     raw: Direct3D12::ID3D12GraphicsCommandList,
+    /// d2r bundles1253: the list's notes for the command log (`passlog1253`).
+    log1253: Vec<String>,
 }
 
 impl crate::DynCommandBuffer for CommandBuffer {}
@@ -951,14 +971,43 @@ struct SamplerIndexBuffer {
     allocation: suballocation::Allocation,
 }
 
+/// sib1133 (d2rvs): one sampler index buffer per distinct sampler index list,
+/// shared by every bind group with that list and freed with the last of them.
+/// The list only holds global sampler heap indexes, which stay valid while any
+/// bind group that names them is alive. `D2R_SAMPLER_TABLE_SHARE=0` turns the
+/// sharing off (one buffer per bind group, as upstream).
+#[derive(Debug)]
+struct SharedSamplerIndexBuffer {
+    key: Vec<sampler::SamplerIndex>,
+    raw: SamplerIndexBuffer,
+}
+
+#[derive(Default)]
+struct SamplerIndexCache {
+    tables: HashMap<Vec<sampler::SamplerIndex>, Arc<SharedSamplerIndexBuffer>>,
+    groups: usize,
+    reported: usize,
+}
+
 #[derive(Debug)]
 pub struct BindGroup {
     handle_views: Option<descriptor::DualHandle>,
-    sampler_index_buffer: Option<SamplerIndexBuffer>,
+    sampler_index_buffer: Option<Arc<SharedSamplerIndexBuffer>>,
     dynamic_buffers: Vec<DynamicBuffer>,
 }
 
 impl crate::DynBindGroup for BindGroup {}
+
+/// d2rvs descheap1248: (used, total) descriptors of the shader-visible CBV/SRV/UAV heap. Every bind
+/// group holds its views there until it is dropped; a full heap fails `create_bind_group` with
+/// `OutOfMemory`, which wgpu-core turns into a lost device. (0, 0) before the first allocation.
+pub fn shader_visible_views1248() -> (u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (
+        descriptor::VIEWS_USED1248.load(Relaxed),
+        descriptor::VIEWS_TOTAL1248.load(Relaxed),
+    )
+}
 
 bitflags::bitflags! {
     #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -1043,6 +1092,7 @@ pub(super) struct ShaderCacheKey {
     entry_point: String,
     stage: naga::ShaderStage,
     shader_model: naga::back::hlsl::ShaderModel,
+    denormal_mode: Option<wgt::DxcDenormalMode>,
 }
 
 pub(super) struct ShaderCacheValue {
@@ -1063,6 +1113,12 @@ impl From<&[u8]> for CompiledShader {
     }
 }
 
+impl From<Arc<[u8]>> for CompiledShader {
+    fn from(bytecode: Arc<[u8]>) -> Self {
+        Self(bytecode)
+    }
+}
+
 impl CompiledShader {
     fn create_native_shader(&self) -> Direct3D12::D3D12_SHADER_BYTECODE {
         Direct3D12::D3D12_SHADER_BYTECODE {
@@ -1070,6 +1126,117 @@ impl CompiledShader {
             BytecodeLength: self.0.len(),
         }
     }
+}
+
+/// Read-only evidence attached to the exact compiled bytecode used by a PSO.
+/// Populated only when the explicit private qualification trace is enabled.
+#[derive(Clone, Debug)]
+pub(super) struct NativeShaderQualification385 {
+    pub stage: naga::ShaderStage,
+    pub entry_point: String,
+    pub profile: String,
+    pub denormal_mode: String,
+    pub hlsl_sha256: String,
+    pub dxil_sha256: String,
+    pub cache_key_sha256: String,
+}
+pub(super) struct LoadedShader385 {
+    shader: CompiledShader,
+    qualification385: Option<NativeShaderQualification385>,
+}
+impl Deref for LoadedShader385 {
+    type Target = CompiledShader;
+    fn deref(&self) -> &CompiledShader {
+        &self.shader
+    }
+}
+impl LoadedShader385 {
+    fn new385(shader: CompiledShader, key: Option<&ShaderCacheKey>) -> Self {
+        let qualification385 = if std::env::var_os("D2R_QUALIFICATION104_TRACE").is_some() {
+            key.map(|k| {
+                use sha2::Digest as _;
+                let hash = |b: &[u8]| format!("{:x}", sha2::Sha256::digest(b));
+                let bytes = shader.0.as_ref();
+                let hlsl_sha256 = hash(k.source.as_bytes());
+                let profile = format!(
+                    "{}_{}",
+                    naga::back::hlsl::shader_stage_to_hlsl_str(k.stage),
+                    k.shader_model.to_str()
+                );
+                let denormal_mode = format!("{:?}", k.denormal_mode);
+                let cache_key_sha256 = hash(
+                    format!(
+                        "{}\0{}\0{:?}\0{}\0{}",
+                        hlsl_sha256, k.entry_point, k.stage, profile, denormal_mode
+                    )
+                    .as_bytes(),
+                );
+                NativeShaderQualification385 {
+                    stage: k.stage,
+                    entry_point: k.entry_point.clone(),
+                    profile,
+                    denormal_mode,
+                    hlsl_sha256,
+                    dxil_sha256: hash(bytes),
+                    cache_key_sha256,
+                }
+            })
+        } else {
+            None
+        };
+        Self {
+            shader,
+            qualification385,
+        }
+    }
+}
+
+// A successful native PSO creation records its exact shader-cache keys, including
+// cache hits. No compiler options, bytecode or cache decisions are changed.
+fn trace_pipeline385(
+    label: Option<&str>,
+    kind: &str,
+    stages: &[&LoadedShader385],
+) -> Result<(), crate::PipelineError> {
+    let Some(root) = std::env::var_os("D2R_QUALIFICATION104_TRACE") else {
+        return Ok(());
+    };
+    use sha2::Digest as _;
+    fn quote(s: &str) -> String {
+        use core::fmt::Write as _;
+        let mut out = String::from("\"");
+        for c in s.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if c <= '\u{1f}' => {
+                    write!(&mut out, "\\u{:04x}", c as u32).unwrap();
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+    let rows = stages.iter().map(|s| match &s.qualification385 {
+        Some(q) => format!("{{\"stage\":{},\"entry_point\":{},\"profile\":{},\"denormal_mode\":{},\"hlsl_sha256\":{},\"dxil_sha256\":{},\"cache_key_sha256\":{}}}",
+            quote(&format!("{:?}",q.stage)),quote(&q.entry_point),quote(&q.profile),quote(&q.denormal_mode),quote(&q.hlsl_sha256),quote(&q.dxil_sha256),quote(&q.cache_key_sha256)),
+        None => String::from("null"),
+    }).collect::<Vec<_>>();
+    let label = label.unwrap_or("");
+    let text = format!("{{\"schema\":\"native-pipeline385-v1\",\"kind\":{},\"label\":{},\"label_sha256\":\"{:x}\",\"stages\":[{}]}}", quote(kind),quote(label),sha2::Sha256::digest(label.as_bytes()),rows.join(","));
+    static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let path = std::path::PathBuf::from(root).join(format!("pso-{n}.stages385.json"));
+    std::fs::write(path, text).map_err(|e| {
+        crate::PipelineError::Linkage(
+            wgt::ShaderStages::all(),
+            format!("native pipeline trace385: {e}"),
+        )
+    })
 }
 
 #[derive(Debug)]
@@ -1435,6 +1602,7 @@ impl crate::Queue for Queue {
         _surface_textures: &[&Texture],
         (signal_fence, signal_value): (&Fence, crate::FenceValue),
     ) -> Result<(), crate::DeviceError> {
+        passlog1253::submitted1253(command_buffers); // d2r bundles1253 command log
         let mut temp_lists = self.temp_lists.lock();
         temp_lists.clear();
         for cmd_buf in command_buffers {
@@ -1572,4 +1740,31 @@ pub enum ShaderModel {
     V6_7,
     V6_8,
     V6_9,
+}
+
+/// Private CPU-only proof, sharing the normal pipeline compiler implementation.
+pub fn experimental_cpu_compile300(
+    options: &wgt::Dx12BackendOptions,
+    source: &str,
+    entry: &str,
+    profile: &str,
+) -> Result<Vec<u8>, String> {
+    shader_compilation::cpu_compile300(options, source, entry, profile)
+}
+
+/// loadperf1204: preload verified `.dxil` / `bundle1204.zstb` entries from `dir` into the in-memory
+/// `DxilCache300` map on a background thread (`D2R_DXIL_MEMCACHE1204=0`: off, `D2R_DXIL_BUNDLE1204=0`: per-file).
+pub fn prewarm_dxil_cache1204(dir: std::path::PathBuf) {
+    shader_compilation::prewarm_dxil_cache1204(dir);
+}
+
+/// loadperf1204: atomically flush any newly compiled DXIL entries into `dxil300/bundle1204.zstb`.
+pub fn flush_dxil_bundle1204() {
+    shader_compilation::flush_dxil_bundle1204();
+}
+
+/// loadperf1204: scan `dxil300` directory (`bundle1204.zstb` + legacy `*.dxil`), removing stale `*.tmp`.
+/// Returns `(entry_count, total_bytes, stale_tmp_removed)`.
+pub fn scan_dxil_cache1204(dir: &std::path::Path) -> (usize, u64, usize) {
+    shader_compilation::scan_dxil_cache1204(dir)
 }

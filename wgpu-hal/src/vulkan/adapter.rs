@@ -228,6 +228,9 @@ pub struct PhysicalDeviceFeatures {
     shader_integer_dot_product:
         Option<vk::PhysicalDeviceShaderIntegerDotProductFeaturesKHR<'static>>,
 
+    /// Features provided by `VK_KHR_shader_float_controls2`.
+    shader_float_controls2: Option<vk::PhysicalDeviceShaderFloatControls2FeaturesKHR<'static>>,
+
     /// Features provided by `VK_KHR_fragment_shader_barycentric`
     shader_barycentrics: Option<vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR<'static>>,
 
@@ -320,6 +323,9 @@ impl PhysicalDeviceFeatures {
             info = info.push_next(feature);
         }
         if let Some(ref mut feature) = self.shader_integer_dot_product {
+            info = info.push_next(feature);
+        }
+        if let Some(ref mut feature) = self.shader_float_controls2 {
             info = info.push_next(feature);
         }
         if let Some(ref mut feature) = self.shader_barycentrics {
@@ -699,6 +705,16 @@ impl PhysicalDeviceFeatures {
                 Some(
                     vk::PhysicalDeviceShaderIntegerDotProductFeaturesKHR::default()
                         .shader_integer_dot_product(private_caps.shader_integer_dot_product),
+                )
+            } else {
+                None
+            },
+            shader_float_controls2: if enabled_extensions
+                .contains(&khr::shader_float_controls2::NAME)
+            {
+                Some(
+                    vk::PhysicalDeviceShaderFloatControls2FeaturesKHR::default()
+                        .shader_float_controls2(private_caps.shader_float_controls2),
                 )
             } else {
                 None
@@ -1338,6 +1354,9 @@ pub struct PhysicalDeviceProperties {
     /// match the Vulkan physical device against a DXGI adapter for interop.
     id: Option<vk::PhysicalDeviceIDProperties<'static>>,
 
+    /// Float-controls properties, core in Vulkan 1.2.
+    float_controls: Option<vk::PhysicalDeviceFloatControlsProperties<'static>>,
+
     /// The device API version.
     ///
     /// Which is the version of Vulkan supported for device-level functionality.
@@ -1637,6 +1656,13 @@ impl PhysicalDeviceProperties {
 
         if requested_features.contains(wgt::Features::EXPERIMENTAL_MESH_SHADER) {
             extensions.push(ext::mesh_shader::NAME);
+        }
+
+        // Optional `VK_KHR_shader_float_controls2` (requires Vulkan 1.2 float controls).
+        if self.device_api_version >= vk::API_VERSION_1_2
+            && self.supports_extension(khr::shader_float_controls2::NAME)
+        {
+            extensions.push(khr::shader_float_controls2::NAME);
         }
 
         // Require `VK_KHR_fragment_shader_barycentric` if an associated feature was requested
@@ -2211,6 +2237,13 @@ impl super::InstanceShared {
                     properties2 = properties2.push_next(next);
                 }
 
+                if capabilities.device_api_version >= vk::API_VERSION_1_2 {
+                    let next = capabilities
+                        .float_controls
+                        .insert(vk::PhysicalDeviceFloatControlsProperties::default());
+                    properties2 = properties2.push_next(next);
+                }
+
                 unsafe {
                     get_device_properties.get_physical_device_properties2(phd, &mut properties2)
                 };
@@ -2419,6 +2452,15 @@ impl super::InstanceShared {
                 let next = features
                     .shader_integer_dot_product
                     .insert(vk::PhysicalDeviceShaderIntegerDotProductFeatures::default());
+                features2 = features2.push_next(next);
+            }
+
+            if capabilities.device_api_version >= vk::API_VERSION_1_2
+                && capabilities.supports_extension(khr::shader_float_controls2::NAME)
+            {
+                let next = features
+                    .shader_float_controls2
+                    .insert(vk::PhysicalDeviceShaderFloatControls2FeaturesKHR::default());
                 features2 = features2.push_next(next);
             }
 
@@ -2746,6 +2788,9 @@ impl super::Instance {
             shader_integer_dot_product: phd_features
                 .shader_integer_dot_product
                 .is_some_and(|ext| ext.shader_integer_dot_product != 0),
+            shader_float_controls2: phd_features
+                .shader_float_controls2
+                .is_some_and(|ext| ext.shader_float_controls2 != 0),
             shader_int8: phd_features
                 .shader_float16_int8
                 .is_some_and(|features| features.shader_int8 != 0),
@@ -3186,6 +3231,17 @@ impl super::Adapter {
                     spv::Capability::DotProductInput4x8BitPackedKHR,
                     spv::Capability::DotProductKHR,
                 ]);
+            }
+            if self.private_caps.shader_float_controls2
+                && enabled_extensions.contains(&khr::shader_float_controls2::NAME)
+                && self
+                    .phd_capabilities
+                    .float_controls
+                    .is_some_and(|p| p.shader_signed_zero_inf_nan_preserve_float32 != 0)
+            {
+                // `FPFastMathMode` decorations and `FPFastMathDefault`
+                // (<https://registry.khronos.org/vulkan/specs/latest/man/html/VK_KHR_shader_float_controls2.html>).
+                capabilities.push(spv::Capability::FloatControls2);
             }
             if self.private_caps.shader_int8 {
                 // See <https://registry.khronos.org/vulkan/specs/latest/man/html/VkPhysicalDeviceShaderFloat16Int8Features.html#extension-features-shaderInt8>.

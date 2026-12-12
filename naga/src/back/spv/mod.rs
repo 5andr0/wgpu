@@ -1048,6 +1048,12 @@ pub struct Std140CompatTypeInfo {
 
 #[expect(missing_debug_implementations, reason = "would be way too verbose?")]
 pub struct Writer {
+    correspondence: Option<crate::correspondence::EmissionReport>,
+    correspondence_owner: Option<crate::correspondence::Owner>,
+    /// map-foliage865c: (annotation index, target id, float) of every NoContraction written.
+    r2_no_contraction865: Vec<(usize, Word, bool)>,
+    r2_entry_ids865: Vec<Word>,
+    r2_last865: Option<crate::correspondence::R2Emission865>,
     physical_layout: PhysicalLayout,
     logical_layout: LogicalLayout,
     id_gen: IdGenerator,
@@ -1375,4 +1381,96 @@ pub fn supported_capabilities() -> crate::valid::Capabilities {
         | Caps::LINEAR_INTERPOLATION
         | Caps::DEBUG_PRINTF
     // No UNRESTRICTED_POINTER_PARAMETERS
+}
+
+/// Emit identical words and an execution-local correspondence relation.
+/// Hash returned words as little-endian bytes alongside the report externally.
+pub fn write_vec_with_report(
+    module: &crate::Module,
+    info: &crate::valid::ModuleInfo,
+    options: &Options,
+    pipeline_options: Option<&PipelineOptions>,
+) -> Result<(Vec<u32>, crate::correspondence::EmissionReport), Error> {
+    use crate::correspondence::*;
+    let mut report = EmissionReport {
+        revision: REVISION,
+        values: Vec::new(),
+        arithmetic: Vec::new(),
+        exp2: Vec::new(),
+        floor: Vec::new(),
+        compare: Vec::new(),
+        r2_865: None,
+        tolerance: Vec::new(),
+        strict_bitcasts865: Vec::new(),
+    };
+    for (owner, fun) in module
+        .functions
+        .iter()
+        .map(|(h, f)| (Owner::Function(h), f))
+        .chain(
+            module
+                .entry_points
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (Owner::EntryPoint(i), &e.function)),
+        )
+    {
+        report
+            .values
+            .extend(fun.expressions.iter().map(|(expression, _)| {
+                (
+                    ExpressionRef { owner, expression },
+                    EmittedValue::OwnerNotEmitted,
+                )
+            }));
+    }
+    let mut w = Writer::new(options)?;
+    w.correspondence = Some(report);
+    let mut words = Vec::new();
+    w.write(
+        module,
+        info,
+        pipeline_options,
+        &options.debug_info,
+        &mut words,
+    )?;
+    Ok((words, w.correspondence.take().unwrap()))
+}
+impl Writer {
+    fn record_arithmetic(
+        &mut self,
+        expression: Handle<crate::Expression>,
+        opcode: spirv::Op,
+        type_id: u32,
+        result_id: u32,
+        arguments: [Handle<crate::Expression>; 2],
+        ids: [u32; 2],
+    ) {
+        use crate::correspondence::*;
+        if let Some(report) = self.correspondence.as_mut() {
+            let owner = self.correspondence_owner.unwrap();
+            report.arithmetic.push(EmittedArithmetic {
+                producer: ExpressionRef { owner, expression },
+                opcode: opcode as u32,
+                type_id,
+                result_id,
+                arguments: [
+                    (
+                        ExpressionRef {
+                            owner,
+                            expression: arguments[0],
+                        },
+                        ids[0],
+                    ),
+                    (
+                        ExpressionRef {
+                            owner,
+                            expression: arguments[1],
+                        },
+                        ids[1],
+                    ),
+                ],
+            });
+        }
+    }
 }
