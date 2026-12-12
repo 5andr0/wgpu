@@ -1481,7 +1481,7 @@ impl DxilCache300 {
         let v = validator300?;
         let mut h = Sha256::new();
         h.update(Self::VERSION);
-        for part in [COMPILER300, VALIDATOR300, v.version.as_str()] {
+        for part in [v.pair[0], v.pair[1], v.version.as_str()] {
             h.update((part.len() as u64).to_le_bytes());
             h.update(part.as_bytes());
         }
@@ -1579,16 +1579,38 @@ impl DxilCache300 {
     }
 }
 
-// Pinned build names of the qualified Windows SDK 10.0.26100.0 x64 pair: the SHA-256 of each DLL,
-// recorded once at qualification. They name the pair in the DxilCache300 key; the DLLs are not hashed
-// at run time. locked300 checks the pins below on the locked file.
-const COMPILER300: &str = "78b5e21a91707b4a567ef281a519c52a45b709561202f54c5ad79c5a315847ed";
-const VALIDATOR300: &str = "77e039c905030a641e53658a008b74e90635a5ea9b6b79eabd0f2003bdfca59a";
-/// (file version of the version resource, byte size) of the DLL named by [`COMPILER300`].
-const COMPILER300_PIN: ([u16; 4], u64) = ([1, 8, 2502, 11], 14_316_920);
-/// (file version of the version resource, byte size) of the DLL named by [`VALIDATOR300`].
-const VALIDATOR300_PIN: ([u16; 4], u64) = ([1, 8, 2502, 11], 1_509_760);
+// Windows SDK 10.0.26100.0 x64 bin and Redist have distinct signatures. Use the
+// qualified SHA-256 names in the cache key without hashing both DLLs per compile.
+const SDK_BIN300: [&str; 2] = [
+    "78b5e21a91707b4a567ef281a519c52a45b709561202f54c5ad79c5a315847ed",
+    "77e039c905030a641e53658a008b74e90635a5ea9b6b79eabd0f2003bdfca59a",
+];
+const SDK_REDIST300: [&str; 2] = [
+    "b855ee494c60a5dd0638d4574bc4d728c87fac5d415b9be3122058b5adefda77",
+    "2ae215743ca9c9c5ccfe4d53856e582c234a300a3186fc987c1d2bbe0738c50a",
+];
+
+fn sdk_pair300(compiler: (u64, u32), validator: (u64, u32)) -> Option<[&'static str; 2]> {
+    match (compiler, validator) {
+        ((14_316_920, 0x00db_6366), (1_509_760, 0x0017_09a7)) => Some(SDK_BIN300),
+        ((14_316_920, 0x00da_a3fc), (1_509_744, 0x0017_9db2)) => Some(SDK_REDIST300),
+        _ => None,
+    }
+}
+
+#[test]
+fn sdk_pair300_rejects_mixed_signatures() {
+    let bin = ((14_316_920, 0x00db_6366), (1_509_760, 0x0017_09a7));
+    let redist = ((14_316_920, 0x00da_a3fc), (1_509_744, 0x0017_9db2));
+    assert_eq!(sdk_pair300(bin.0, bin.1), Some(SDK_BIN300));
+    assert_eq!(sdk_pair300(redist.0, redist.1), Some(SDK_REDIST300));
+    assert_eq!(sdk_pair300(bin.0, redist.1), None);
+    assert_eq!(sdk_pair300(redist.0, bin.1), None);
+    assert_ne!(SDK_BIN300, SDK_REDIST300);
+}
+
 struct PinnedValidator300 {
+    pair: [&'static str; 2],
     validator: Dxc::IDxcValidator,
     version: String,
     _library: DxcLib,
@@ -1644,14 +1666,11 @@ fn file_version300(path: &std::path::Path) -> Option<[u16; 4]> {
         f[3] as u16,
     ])
 }
-/// Opens `path` shared for reading only (no writer while the handle lives) and checks the pinned
-/// file version and byte size; the contents are not hashed.
-fn locked300(
-    path: &std::path::Path,
-    expected: ([u16; 4], u64),
-) -> Result<std::fs::File, crate::DeviceError> {
+/// Lock the versioned file and read its byte count and PE optional header checksum.
+fn locked300(path: &std::path::Path) -> Result<(std::fs::File, (u64, u32)), crate::DeviceError> {
+    use std::io::{Read, Seek, SeekFrom};
     use std::os::windows::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(1)
         .open(path)
@@ -1660,14 +1679,23 @@ fn locked300(
         .metadata()
         .map_err(|_| crate::DeviceError::Unexpected)?
         .len();
-    if size != expected.1 || file_version300(path) != Some(expected.0) {
+    if file_version300(path) != Some([1, 8, 2502, 11]) {
         log::warn!(
-            "qualified DXC pair: {} is not the pinned build (version, size)",
+            "qualified DXC pair: {} has a different file version",
             path.display()
         );
         return Err(crate::DeviceError::Unexpected);
     }
-    Ok(file)
+    let mut field = |at| {
+        let mut bytes = [0; 4];
+        file.seek(SeekFrom::Start(at))
+            .and_then(|_| file.read_exact(&mut bytes))
+            .map_err(|_| crate::DeviceError::Unexpected)?;
+        Ok::<_, crate::DeviceError>(u32::from_le_bytes(bytes))
+    };
+    let pe = u64::from(field(0x3c)?);
+    let checksum = field(pe + 4 + 20 + 64)?;
+    Ok((file, (size, checksum)))
 }
 fn loaded300(name: &str, expected: &std::path::Path) -> Result<(), crate::DeviceError> {
     #[link(name = "kernel32")]
@@ -1705,10 +1733,13 @@ impl CompilerContainer {
         let validator = validator
             .canonicalize()
             .map_err(|_| crate::DeviceError::Unexpected)?;
-        let files = [
-            locked300(&dxc, COMPILER300_PIN)?,
-            locked300(&validator, VALIDATOR300_PIN)?,
-        ];
+        let (compiler_file, compiler_id) = locked300(&dxc)?;
+        let (validator_file, validator_id) = locked300(&validator)?;
+        let pair = sdk_pair300(compiler_id, validator_id).ok_or_else(|| {
+            log::warn!("qualified DXC pair: expected matching x64 SDK tools or redistributables");
+            crate::DeviceError::Unexpected
+        })?;
+        let files = [compiler_file, validator_file];
         let library = DxcLib::new_dynamic(validator.clone())
             .map_err(|e| GetContainerError::FailedToLoad("qualified SDK dxil.dll", e))?;
         loaded300("dxil.dll", &validator)?;
@@ -1723,6 +1754,7 @@ impl CompilerContainer {
         loaded300("dxcompiler.dll", &dxc)?;
         if let Self::DynamicDxc(c) = &mut container {
             c.validator300 = Some(PinnedValidator300 {
+                pair,
                 validator: sdk,
                 version: format!("{major}.{minor}"),
                 _library: library,
