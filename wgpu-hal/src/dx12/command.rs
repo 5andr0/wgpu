@@ -155,7 +155,10 @@ impl super::CommandEncoder {
                     }
                 }
             }
-        } else if barrier.usage.from == wgt::TextureUses::STORAGE_READ_WRITE {
+        } else if barrier.usage.from == wgt::TextureUses::STORAGE_READ_WRITE
+            || barrier.usage.from == wgt::TextureUses::STORAGE_ATOMIC
+            || barrier.usage.to == wgt::TextureUses::STORAGE_ATOMIC
+        {
             let raw = Direct3D12::D3D12_RESOURCE_BARRIER {
                 Type: Direct3D12::D3D12_RESOURCE_BARRIER_TYPE_UAV,
                 Flags: Direct3D12::D3D12_RESOURCE_BARRIER_FLAG_NONE,

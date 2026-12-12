@@ -216,7 +216,9 @@ pub fn map_texture_usage_to_state(usage: wgt::TextureUses) -> Direct3D12::D3D12_
     if usage.intersects(wgt::TextureUses::DEPTH_WRITE | wgt::TextureUses::STENCIL_WRITE) {
         state |= Direct3D12::D3D12_RESOURCE_STATE_DEPTH_WRITE;
     }
-    if usage.intersects(Tu::STORAGE_READ_ONLY | Tu::STORAGE_WRITE_ONLY | Tu::STORAGE_READ_WRITE) {
+    if usage.intersects(
+        Tu::STORAGE_READ_ONLY | Tu::STORAGE_WRITE_ONLY | Tu::STORAGE_READ_WRITE | Tu::STORAGE_ATOMIC,
+    ) {
         state |= Direct3D12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     }
     state
@@ -524,4 +526,12 @@ pub(crate) fn map_texture_component_swizzle(
         map_component_swizzle(swizzle.b),
         map_component_swizzle(swizzle.a),
     )
+}
+
+#[test]
+fn atomic_texture_uses_unordered_access() {
+    assert_eq!(
+        map_texture_usage_to_state(wgt::TextureUses::STORAGE_ATOMIC),
+        Direct3D12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
 }
