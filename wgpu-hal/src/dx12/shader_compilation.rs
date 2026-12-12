@@ -35,7 +35,7 @@ pub(super) struct CompilerStaticDxc {
 }
 
 #[derive(Debug, Error)]
-pub(super) enum GetContainerError {
+enum GetContainerError {
     #[error(transparent)]
     Device(#[from] crate::DeviceError),
     #[error("Failed to load {0}: {1}")]
@@ -43,11 +43,52 @@ pub(super) enum GetContainerError {
 }
 
 impl CompilerContainer {
-    pub(super) fn new_fxc() -> Result<Self, GetContainerError> {
+    pub(super) fn new(options: &wgt::Dx12BackendOptions) -> Result<Self, crate::InstanceError> {
+        let fxc = || {
+            if options.dxc_denormal_mode.is_some() {
+                return Err(crate::InstanceError::new(String::from(
+                    "An explicit denormal mode requires DXC and cannot be used with FXC",
+                )));
+            }
+            Self::new_fxc().map_err(|e| {
+                crate::InstanceError::with_source(String::from("Failed to load FXC"), e)
+            })
+        };
+        let static_dxc = || {
+            if options.dxc_denormal_mode.is_some() && !cfg!(static_dxc) {
+                return Err(crate::InstanceError::new(String::from(
+                    "An explicit denormal mode requires DXC but static DXC is unavailable",
+                )));
+            }
+            Self::new_static_dxc().map_err(|e| {
+                crate::InstanceError::with_source(String::from("Failed to load static DXC"), e)
+            })
+        };
+        let dynamic_error =
+            |e| crate::InstanceError::with_source(String::from("Failed to load dynamic DXC"), e);
+
+        match &options.shader_compiler {
+            wgt::Dx12Compiler::DynamicDxc { dxc_path } => {
+                Self::new_dynamic_dxc(dxc_path.as_str().into()).map_err(dynamic_error)
+            }
+            wgt::Dx12Compiler::StaticDxc => static_dxc(),
+            wgt::Dx12Compiler::Fxc => fxc(),
+            wgt::Dx12Compiler::Auto if cfg!(static_dxc) => static_dxc(),
+            wgt::Dx12Compiler::Auto => match Self::new_dynamic_dxc("dxcompiler.dll".into()) {
+                // Only fall back when the library is missing and FXC supports the requested options.
+                Err(GetContainerError::FailedToLoad(..)) if options.dxc_denormal_mode.is_none() => {
+                    fxc()
+                }
+                result => result.map_err(dynamic_error),
+            },
+        }
+    }
+
+    fn new_fxc() -> Result<Self, GetContainerError> {
         FxcLib::new_dynamic().map(|fxc| Self::Fxc(CompilerFxc { fxc }))
     }
 
-    pub(super) fn new_dynamic_dxc(dxc_path: PathBuf) -> Result<Self, GetContainerError> {
+    fn new_dynamic_dxc(dxc_path: PathBuf) -> Result<Self, GetContainerError> {
         let dxc = DxcLib::new_dynamic(dxc_path)
             .map_err(|e| GetContainerError::FailedToLoad("dxcompiler.dll", e))?;
 
@@ -69,7 +110,7 @@ impl CompilerContainer {
     }
 
     /// Creates a [`CompilerContainer`] that delegates to the statically-linked version of DXC.
-    pub(super) fn new_static_dxc() -> Result<CompilerContainer, crate::DeviceError> {
+    fn new_static_dxc() -> Result<CompilerContainer, crate::DeviceError> {
         #[cfg(static_dxc)]
         {
             unsafe {
@@ -108,32 +149,31 @@ impl CompilerContainer {
     pub(super) fn compile(
         &self,
         device: &super::Device,
-        source: &str,
+        key: &super::ShaderCacheKey,
         source_name: Option<&CStr>,
-        raw_ep: &str,
         stage_bit: wgt::ShaderStages,
-        full_stage: &str,
     ) -> Result<super::CompiledShader, crate::PipelineError> {
+        validate_denormal_mode(key.denormal_mode, key.shader_model)
+            .map_err(|message| crate::PipelineError::Linkage(stage_bit, message.into()))?;
+        let full_stage = format!(
+            "{}_{}",
+            naga::back::hlsl::shader_stage_to_hlsl_str(key.stage),
+            key.shader_model.to_str()
+        );
         match self {
             CompilerContainer::Fxc(CompilerFxc { fxc }) => compile_fxc(
                 device,
-                source,
+                &key.source,
                 source_name,
-                raw_ep,
+                &key.entry_point,
                 stage_bit,
-                full_stage,
+                &full_stage,
                 fxc,
             ),
             CompilerContainer::DynamicDxc(CompilerDynamicDxc { compiler, .. })
-            | CompilerContainer::StaticDxc(CompilerStaticDxc { compiler, .. }) => compile_dxc(
-                device,
-                source,
-                source_name,
-                raw_ep,
-                stage_bit,
-                full_stage,
-                compiler,
-            ),
+            | CompilerContainer::StaticDxc(CompilerStaticDxc { compiler, .. }) => {
+                compile_dxc(device, key, source_name, stage_bit, &full_stage, compiler)
+            }
         }
     }
 }
@@ -363,11 +403,66 @@ fn as_err_str(blob: &Dxc::IDxcBlobUtf8) -> Result<&str, crate::DeviceError> {
         .map_err(|_| crate::DeviceError::Unexpected)
 }
 
+// Check the actual target profile selected for this shader.
+fn validate_denormal_mode(
+    mode: Option<wgt::DxcDenormalMode>,
+    shader_model: naga::back::hlsl::ShaderModel,
+) -> Result<(), &'static str> {
+    if mode.is_some() && shader_model < naga::back::hlsl::ShaderModel::V6_2 {
+        Err("An explicit DXC denormal mode requires shader model 6.2 or later")
+    } else {
+        Ok(())
+    }
+}
+
+// The caller keeps the three owned UTF-16 strings alive through Compile. All other
+// pointers refer to static strings. Leave the existing argument order intact for None.
+fn dxc_arguments(
+    source_name: Option<&OPCWSTR>,
+    raw_ep: &OPCWSTR,
+    full_stage: &OPCWSTR,
+    debug: bool,
+    enable_16bit: bool,
+    denormal_mode: Option<wgt::DxcDenormalMode>,
+) -> arrayvec::ArrayVec<PCWSTR, 15> {
+    let mut compile_args = arrayvec::ArrayVec::<PCWSTR, 15>::new_const();
+    if let Some(source_name) = source_name {
+        compile_args.push(source_name.ptr());
+    }
+    compile_args.extend([
+        windows::core::w!("-E"),
+        raw_ep.ptr(),
+        windows::core::w!("-T"),
+        full_stage.ptr(),
+        windows::core::w!("-HV"),
+        windows::core::w!("2018"), // Naga does not support HLSL 2021 yet.
+        windows::core::w!("-no-warnings"),
+        Dxc::DXC_ARG_ENABLE_STRICTNESS,
+    ]);
+    if debug {
+        compile_args.push(Dxc::DXC_ARG_DEBUG);
+        compile_args.push(Dxc::DXC_ARG_SKIP_OPTIMIZATIONS);
+    }
+    if enable_16bit {
+        compile_args.push(windows::core::w!("-enable-16bit-types"));
+    }
+    if let Some(mode) = denormal_mode {
+        compile_args.extend([
+            windows::core::w!("-denorm"),
+            match mode {
+                wgt::DxcDenormalMode::Any => windows::core::w!("any"),
+                wgt::DxcDenormalMode::Preserve => windows::core::w!("preserve"),
+                wgt::DxcDenormalMode::FlushToZero => windows::core::w!("ftz"),
+            },
+        ]);
+    }
+    compile_args
+}
+
 fn compile_dxc(
     device: &crate::dx12::Device,
-    source: &str,
+    key: &super::ShaderCacheKey,
     source_name: Option<&CStr>,
-    raw_ep: &str,
     stage_bit: wgt::ShaderStages,
     full_stage: &str,
     compiler: &Dxc::IDxcCompiler3,
@@ -378,27 +473,10 @@ fn compile_dxc(
         .and_then(|cstr| cstr.to_str().ok())
         .and_then(sanitize_source_name);
     let source_name = source_name.as_deref().map(OPCWSTR::new);
-    let raw_ep = OPCWSTR::new(raw_ep);
+    let raw_ep = OPCWSTR::new(&key.entry_point);
     let full_stage = OPCWSTR::new(full_stage);
 
-    let mut compile_args = arrayvec::ArrayVec::<PCWSTR, 13>::new_const();
-
-    if let Some(source_name) = source_name.as_ref() {
-        compile_args.push(source_name.ptr())
-    }
-
-    compile_args.extend([
-        windows::core::w!("-E"),
-        raw_ep.ptr(),
-        windows::core::w!("-T"),
-        full_stage.ptr(),
-        windows::core::w!("-HV"),
-        windows::core::w!("2018"), // Use HLSL 2018, Naga doesn't supported 2021 yet.
-        windows::core::w!("-no-warnings"),
-        Dxc::DXC_ARG_ENABLE_STRICTNESS,
-    ]);
-
-    if device
+    let debug = device
         .shared
         .private_caps
         .instance_flags
@@ -407,22 +485,22 @@ fn compile_dxc(
             .shared
             .private_caps
             .workarounds
-            .avoid_shader_debug_info
-    {
-        compile_args.push(Dxc::DXC_ARG_DEBUG);
-        compile_args.push(Dxc::DXC_ARG_SKIP_OPTIMIZATIONS);
-    }
-
-    if device
+            .avoid_shader_debug_info;
+    let enable_16bit = device
         .features
-        .intersects(wgt::Features::SHADER_F16 | wgt::Features::SHADER_I16)
-    {
-        compile_args.push(windows::core::w!("-enable-16bit-types"));
-    }
+        .intersects(wgt::Features::SHADER_F16 | wgt::Features::SHADER_I16);
+    let compile_args = dxc_arguments(
+        source_name.as_ref(),
+        &raw_ep,
+        &full_stage,
+        debug,
+        enable_16bit,
+        key.denormal_mode,
+    );
 
     let buffer = Dxc::DxcBuffer {
-        Ptr: source.as_ptr().cast(),
-        Size: source.len(),
+        Ptr: key.source.as_ptr().cast(),
+        Size: key.source.len(),
         Encoding: Dxc::DXC_CP_UTF8.0,
     };
 
@@ -540,5 +618,267 @@ mod tests {
     #[test]
     fn sanitize_source_name_drops_empty() {
         assert_eq!(sanitize_source_name(""), None);
+    }
+}
+
+#[cfg(test)]
+mod denormal_mode_tests {
+    use super::*;
+    use naga::back::hlsl::ShaderModel;
+    use wgt::DxcDenormalMode::{Any, FlushToZero, Preserve};
+
+    #[test]
+    fn denormal_arguments_preserve_defaults_and_optional_flags() {
+        let name = OPCWSTR::new("./shader");
+        let entry = OPCWSTR::new("main");
+        let profile = OPCWSTR::new("cs_6_2");
+        for named in [false, true] {
+            for debug in [false, true] {
+                for enable_16bit in [false, true] {
+                    let mut expected = Vec::new();
+                    if named {
+                        expected.push("./shader");
+                    }
+                    expected.extend([
+                        "-E",
+                        "main",
+                        "-T",
+                        "cs_6_2",
+                        "-HV",
+                        "2018",
+                        "-no-warnings",
+                        "-Ges",
+                    ]);
+                    if debug {
+                        expected.extend(["-Zi", "-Od"]);
+                    }
+                    if enable_16bit {
+                        expected.push("-enable-16bit-types");
+                    }
+                    for (mode, value) in [
+                        (None, None),
+                        (Some(Any), Some("any")),
+                        (Some(Preserve), Some("preserve")),
+                        (Some(FlushToZero), Some("ftz")),
+                    ] {
+                        let args = dxc_arguments(
+                            named.then_some(&name),
+                            &entry,
+                            &profile,
+                            debug,
+                            enable_16bit,
+                            mode,
+                        );
+                        // SAFETY: The strings backing the argument pointers are still in scope.
+                        let actual: Vec<_> = args
+                            .iter()
+                            .map(|arg| unsafe { arg.to_string().unwrap() })
+                            .collect();
+                        let mut expected = expected.clone();
+                        if let Some(value) = value {
+                            expected.extend(["-denorm", value]);
+                        }
+                        assert_eq!(actual, expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn denormal_profile_requirements() {
+        for profile in [
+            ShaderModel::V5_0,
+            ShaderModel::V5_1,
+            ShaderModel::V6_0,
+            ShaderModel::V6_1,
+            ShaderModel::V6_2,
+            ShaderModel::V6_7,
+            ShaderModel::V6_8,
+            ShaderModel::V6_9,
+        ] {
+            assert!(validate_denormal_mode(None, profile).is_ok());
+            for mode in [Any, Preserve, FlushToZero] {
+                assert_eq!(
+                    validate_denormal_mode(Some(mode), profile).is_ok(),
+                    profile >= ShaderModel::V6_2
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn denormal_cache_identity() {
+        use hashbrown::HashSet;
+        let mut keys = HashSet::new();
+        for mode in [None, Some(Any), Some(Preserve), Some(FlushToZero)] {
+            let key = || super::super::ShaderCacheKey {
+                source: String::from("same HLSL"),
+                entry_point: String::from("main"),
+                stage: naga::ShaderStage::Compute,
+                shader_model: ShaderModel::V6_2,
+                denormal_mode: mode,
+            };
+            assert!(keys.insert(key()));
+            assert!(!keys.insert(key()));
+        }
+        assert_eq!(keys.len(), 4);
+    }
+
+    #[test]
+    fn denormal_fxc_rejects_explicit_modes() {
+        let mut options = wgt::Dx12BackendOptions {
+            shader_compiler: wgt::Dx12Compiler::Fxc,
+            ..Default::default()
+        };
+        assert!(matches!(
+            CompilerContainer::new(&options),
+            Ok(CompilerContainer::Fxc(_))
+        ));
+        for mode in [Any, Preserve, FlushToZero] {
+            options.dxc_denormal_mode = Some(mode);
+            assert!(CompilerContainer::new(&options).is_err());
+        }
+    }
+
+    #[test]
+    fn denormal_auto_requires_dxc_only_for_explicit_modes() {
+        let mut options = wgt::Dx12BackendOptions {
+            shader_compiler: wgt::Dx12Compiler::Auto,
+            ..Default::default()
+        };
+        let default = CompilerContainer::new(&options).unwrap();
+        options.dxc_denormal_mode = Some(Preserve);
+        let explicit = CompilerContainer::new(&options);
+        match default {
+            CompilerContainer::Fxc(_) => assert!(explicit.is_err()),
+            CompilerContainer::DynamicDxc(_) => {
+                assert!(matches!(explicit, Ok(CompilerContainer::DynamicDxc(_))));
+            }
+            CompilerContainer::StaticDxc(_) => {
+                assert!(matches!(explicit, Ok(CompilerContainer::StaticDxc(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn denormal_static_compiler_selection() {
+        for mode in [Any, Preserve, FlushToZero] {
+            let options = wgt::Dx12BackendOptions {
+                shader_compiler: wgt::Dx12Compiler::StaticDxc,
+                dxc_denormal_mode: Some(mode),
+                ..Default::default()
+            };
+            let result = CompilerContainer::new(&options);
+            #[cfg(static_dxc)]
+            assert!(matches!(result, Ok(CompilerContainer::StaticDxc(_))));
+            #[cfg(not(static_dxc))]
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn denormal_missing_dynamic_compiler() {
+        let options = wgt::Dx12BackendOptions {
+            shader_compiler: wgt::Dx12Compiler::DynamicDxc {
+                dxc_path: String::from("nonexistent-wgpu-denormal-test.dll"),
+            },
+            dxc_denormal_mode: Some(Preserve),
+            ..Default::default()
+        };
+        assert!(CompilerContainer::new(&options).is_err());
+    }
+}
+
+#[cfg(test)]
+mod denormal_compiler_tests {
+    use super::*;
+
+    // Run the test executable from a directory containing the desired DXC DLL.
+    // This uses compiler COM APIs only; it never creates a graphics device.
+    #[test]
+    #[ignore = "requires dxcompiler.dll in the working directory"]
+    fn denormal_actual_dxc() {
+        let source = r#"
+[noinline] float controlled(float x, float y) { precise float p = x * y; return p; }
+float4 main(float4 x : TEXCOORD0) : SV_Target {
+    return float4(controlled(x.x, x.y), x.z + x.w, 0.0, 1.0);
+}
+"#;
+        let entry = OPCWSTR::new("main");
+        let profile = OPCWSTR::new("ps_6_2");
+        for (mode, value) in [
+            (None, None),
+            (Some(wgt::DxcDenormalMode::Any), Some("any")),
+            (Some(wgt::DxcDenormalMode::Preserve), Some("preserve")),
+            (Some(wgt::DxcDenormalMode::FlushToZero), Some("ftz")),
+        ] {
+            let options = wgt::Dx12BackendOptions {
+                shader_compiler: wgt::Dx12Compiler::DynamicDxc {
+                    dxc_path: std::env::current_dir()
+                        .unwrap()
+                        .join("dxcompiler.dll")
+                        .into_os_string()
+                        .into_string()
+                        .unwrap(),
+                },
+                dxc_denormal_mode: mode,
+                ..Default::default()
+            };
+            let CompilerContainer::DynamicDxc(dxc) = CompilerContainer::new(&options).unwrap()
+            else {
+                unreachable!()
+            };
+            let args = dxc_arguments(
+                None,
+                &entry,
+                &profile,
+                false,
+                false,
+                options.dxc_denormal_mode,
+            );
+            let buffer = Dxc::DxcBuffer {
+                Ptr: source.as_ptr().cast(),
+                Size: source.len(),
+                Encoding: Dxc::DXC_CP_UTF8.0,
+            };
+            let result: Dxc::IDxcResult =
+                unsafe { dxc.compiler.Compile(&buffer, Some(&args), None) }.unwrap();
+            let errors = get_output::<Dxc::IDxcBlobUtf8>(&result, Dxc::DXC_OUT_ERRORS).unwrap();
+            if unsafe { errors.GetStringLength() } != 0 {
+                panic!("DXC compile error: {}", as_err_str(&errors).unwrap());
+            }
+            let object = get_output::<Dxc::IDxcBlob>(&result, Dxc::DXC_OUT_OBJECT).unwrap();
+            let buffer = Dxc::DxcBuffer {
+                Ptr: unsafe { object.GetBufferPointer() },
+                Size: unsafe { object.GetBufferSize() },
+                Encoding: 0,
+            };
+            let disassembly: Dxc::IDxcResult =
+                unsafe { dxc.compiler.Disassemble(&buffer) }.unwrap();
+            let text =
+                get_output::<Dxc::IDxcBlobUtf8>(&disassembly, Dxc::DXC_OUT_DISASSEMBLY).unwrap();
+            let text = as_err_str(&text).unwrap();
+            let mut functions = 0;
+            for line in text.lines().filter(|line| line.starts_with("define ")) {
+                functions += 1;
+                let attrs = if let Some((_, tail)) = line.rsplit_once('#') {
+                    let group = tail.split_whitespace().next().unwrap();
+                    let prefix = format!("attributes #{group} =");
+                    text.lines().find(|line| line.starts_with(&prefix)).unwrap()
+                } else {
+                    ""
+                };
+                if let Some(value) = value {
+                    assert!(attrs.contains(&format!("\"fp32-denorm-mode\"=\"{value}\"")));
+                } else {
+                    assert!(!attrs.contains("fp32-denorm-mode"));
+                }
+            }
+            assert_eq!(functions, 2);
+            assert!(text.contains("fmul float"));
+            assert!(!text.contains("fmul fast"));
+            assert!(text.contains("fadd fast"));
+        }
     }
 }

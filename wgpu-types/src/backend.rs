@@ -962,6 +962,23 @@ impl Dx12AgilitySDK {
     }
 }
 
+/// Controls how DXC handles denormal (subnormal) values in 32-bit floating-point arithmetic.
+///
+/// This selects DXC's `-denorm` option for the whole shader, including helper functions
+/// and arithmetic not marked `precise`. It does not select precision or contraction
+/// rules, change intrinsic-specific rules, or affect 16-bit or 64-bit arithmetic.
+/// Requires DXC and shader model 6.2 or later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum DxcDenormalMode {
+    /// Permit either flushing or preserving denormals, as chosen by the implementation.
+    Any,
+    /// Preserve denormal inputs and results for mode-controlled arithmetic.
+    Preserve,
+    /// Flush denormal inputs and results to sign-preserving zero for mode-controlled arithmetic.
+    FlushToZero,
+}
+
 /// Configuration for the DX12 backend.
 ///
 /// Part of [`BackendOptions`].
@@ -969,6 +986,16 @@ impl Dx12AgilitySDK {
 pub struct Dx12BackendOptions {
     /// Which DX12 shader compiler to use.
     pub shader_compiler: Dx12Compiler,
+    /// Optional DXC mode for all f32 arithmetic governed by denormal-mode selection.
+    ///
+    /// `None` (the default) leaves the compiler invocation unchanged. An explicit
+    /// mode requires DXC. DX12 backend initialization fails if FXC is selected
+    /// or [`Dx12Compiler::Auto`] cannot load DXC. Shader compilation fails below
+    /// shader model 6.2, even for [`DxcDenormalMode::FlushToZero`].
+    ///
+    /// Applies to generated and passthrough HLSL, but cannot change precompiled DXIL.
+    /// This setting has no environment variable. [`Self::with_env`] preserves it.
+    pub dxc_denormal_mode: Option<DxcDenormalMode>,
     /// Presentation system to use.
     pub presentation_system: Dx12SwapchainKind,
     /// Whether to wait for the latency waitable object before acquiring the next swapchain image.
@@ -990,9 +1017,9 @@ pub struct Dx12BackendOptions {
 }
 
 impl Dx12BackendOptions {
-    /// Choose DX12 backend options by calling `from_env` on every field.
+    /// Choose DX12 backend options using environment overrides where available.
     ///
-    /// See those methods for more information.
+    /// [`Self::dxc_denormal_mode`] defaults to `None`.
     #[must_use]
     pub fn from_env_or_default() -> Self {
         let compiler = Dx12Compiler::from_env().unwrap_or_default();
@@ -1002,6 +1029,7 @@ impl Dx12BackendOptions {
         let agility_sdk = Dx12AgilitySDK::from_env();
         Self {
             shader_compiler: compiler,
+            dxc_denormal_mode: None,
             presentation_system,
             latency_waitable_object,
             force_shader_model: ForceShaderModelToken::default(),
@@ -1011,7 +1039,7 @@ impl Dx12BackendOptions {
 
     /// Takes the given options, modifies them based on the environment variables, and returns the result.
     ///
-    /// This is equivalent to calling `with_env` on every field.
+    /// Preserves the configured [`Self::dxc_denormal_mode`].
     #[must_use]
     pub fn with_env(self) -> Self {
         let shader_compiler = self.shader_compiler.with_env();
@@ -1023,6 +1051,7 @@ impl Dx12BackendOptions {
             .or_else(Dx12AgilitySDK::from_env);
         Self {
             shader_compiler,
+            dxc_denormal_mode: self.dxc_denormal_mode,
             presentation_system,
             latency_waitable_object,
             force_shader_model: ForceShaderModelToken::default(),
@@ -1628,5 +1657,55 @@ mod metal_tests {
         let selected = defaults.with_env_values(Some(" 2.4 "), true);
         assert_eq!(selected.msl_version, Some(Version::Version2_4));
         assert!(selected.probe_msl_version);
+    }
+}
+
+#[cfg(test)]
+mod dxc_denormal_mode_tests {
+    use super::*;
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn denormal_mode_serde_round_trip() {
+        for mode in [
+            None,
+            Some(DxcDenormalMode::Any),
+            Some(DxcDenormalMode::Preserve),
+            Some(DxcDenormalMode::FlushToZero),
+        ] {
+            let encoded = serde_json::to_string(&mode).unwrap();
+            let decoded: Option<DxcDenormalMode> = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, mode);
+        }
+    }
+
+    #[test]
+    fn denormal_mode_defaults_and_environment() {
+        assert_eq!(
+            <Dx12BackendOptions as Default>::default().dxc_denormal_mode,
+            None
+        );
+        const OPTIONS: Dx12BackendOptions = Dx12BackendOptions::default();
+        assert_eq!(OPTIONS.dxc_denormal_mode, None);
+        assert_eq!(
+            Dx12BackendOptions::from_env_or_default().dxc_denormal_mode,
+            None
+        );
+        for mode in [
+            DxcDenormalMode::Any,
+            DxcDenormalMode::Preserve,
+            DxcDenormalMode::FlushToZero,
+        ] {
+            let options = Dx12BackendOptions {
+                dxc_denormal_mode: Some(mode),
+                ..Default::default()
+            };
+            assert_eq!(options.clone().with_env().dxc_denormal_mode, Some(mode));
+            let options = BackendOptions {
+                dx12: options,
+                ..Default::default()
+            };
+            assert_eq!(options.with_env().dx12.dxc_denormal_mode, Some(mode));
+        }
     }
 }
