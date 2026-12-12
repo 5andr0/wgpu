@@ -1783,11 +1783,10 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
 
                         let arg_count = fun.argument_count();
                         inst.expect(base_wc + arg_count as u16)?;
-                        let arg = {
-                            let arg_id = self.next()?;
-                            let lexp = self.lookup_expression.lookup(arg_id)?;
-                            get_expr_handle!(arg_id, lexp)
-                        };
+                        let input_id = self.next()?;
+                        let input = self.lookup_expression.lookup(input_id)?;
+                        let input_type = input.type_id;
+                        let arg = get_expr_handle!(input_id, input);
                         let arg1 = if arg_count > 1 {
                             let arg_id = self.next()?;
                             let lexp = self.lookup_expression.lookup(arg_id)?;
@@ -1817,10 +1816,28 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                             arg2,
                             arg3,
                         };
+                        let handle = ctx.expressions.append(expr, span);
+                        self.register_arithmetic_control(ctx, result_id, handle)?;
+                        if self.pending_exp2.remove(&result_id) {
+                            let scalar_f32 = |id| {
+                                self.lookup_type.get(&id).is_some_and(|t| {
+                                    ctx.module.types[t.handle].inner
+                                        == crate::TypeInner::Scalar(crate::Scalar::F32)
+                                })
+                            };
+                            if fun != Mf::Exp2
+                                || !scalar_f32(input_type)
+                                || !scalar_f32(result_type_id)
+                            {
+                                return Err(Error::UnsupportedExp2Control(result_id));
+                            }
+                            ctx.expression_controls
+                                .insert(handle, crate::ArithmeticControl::Exp2F32NoRefactoringV1);
+                        }
                         self.lookup_expression.insert(
                             result_id,
                             LookupExpression {
-                                handle: ctx.expressions.append(expr, span),
+                                handle,
                                 type_id: result_type_id,
                                 block_id,
                             },
