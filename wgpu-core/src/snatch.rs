@@ -179,6 +179,7 @@ pub struct SnatchLock {
 static EPOCH1253: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// The current snatch epoch (see [`EPOCH1253`]); read while holding a shared snatch guard.
+#[cfg_attr(not(all(dx12, feature = "std")), allow(dead_code))] // only native bundles (dx12) read it
 pub(crate) fn epoch1253() -> u64 {
     EPOCH1253.load(core::sync::atomic::Ordering::Relaxed)
 }

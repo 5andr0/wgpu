@@ -1080,6 +1080,7 @@ impl CommandEncoder {
         snatch_guard: &SnatchGuard,
     ) {
         profiling::scope!("insert_barriers");
+        #[cfg(dx12)] // d2r bundles1253: diagnostic timing is dx12-only
         let _t1253 = hal::timing1253::CoreSpan::new(hal::timing1253::C_BARRIERS); // d2r bundles1253 (diagnostic)
 
         base.buffers.set_from_tracker(&head.buffers);
@@ -1095,6 +1096,7 @@ impl CommandEncoder {
         snatch_guard: &SnatchGuard,
     ) {
         profiling::scope!("insert_barriers");
+        #[cfg(dx12)] // d2r bundles1253: diagnostic timing is dx12-only
         let _t1253 = hal::timing1253::CoreSpan::new(hal::timing1253::C_BARRIERS); // d2r bundles1253 (diagnostic)
 
         base.buffers.set_from_usage_scope(&head.buffers);
@@ -1157,6 +1159,7 @@ impl CommandEncoder {
     ) -> Result<(), CommandEncoderError> {
         device.check_is_valid()?;
         let snatch_guard = {
+            #[cfg(dx12)] // d2r bundles1253: diagnostic timing is dx12-only
             let _l1253 = hal::timing1253::CoreSpan::new(hal::timing1253::C_LOCK); // d2r bundles1253 (diagnostic)
             device.snatchable_lock.read()
         };
@@ -1386,8 +1389,10 @@ impl CommandEncoder {
         desc: &wgt::CommandBufferDescriptor<Label>,
     ) -> (Arc<CommandBuffer>, Option<CommandEncoderError>) {
         // d2r bundles1253 (local authored patch, diagnostic only): wgpu-core phase timing.
+        #[cfg(dx12)] // d2r bundles1253: diagnostic timing is dx12-only
         let _t1253 = hal::timing1253::CoreSpan::new(hal::timing1253::C_FINISH);
         let status = {
+            #[cfg(dx12)] // d2r bundles1253: diagnostic timing is dx12-only
             let _l1253 = hal::timing1253::CoreSpan::new(hal::timing1253::C_LOCK);
             self.data.lock()
         }

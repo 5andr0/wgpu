@@ -1301,6 +1301,7 @@ impl RenderBundle {
     /// off blocks of the in-run A/B, otherwise the deduplicated ones).
     pub(super) fn init_actions1253(&self) -> (&[BufferInitTrackerAction], &[TextureInitTrackerAction]) {
         match &self.init_full1253 {
+            #[cfg(dx12)] // d2r bundles1253: diagnostic timing is dx12-only
             Some((buffers, textures)) if hal::timing1253::validation_cuts_off1253() => (buffers, textures),
             _ => (&self.buffer_memory_init_actions, &self.texture_memory_init_actions),
         }
@@ -1357,7 +1358,7 @@ impl RenderBundle {
             )
         };
         #[cfg(not(all(dx12, feature = "std")))]
-        let native = None;
+        let native: Option<Result<(), ExecutionError>> = None;
         match native {
             Some(result) => result?,
             None => unsafe {
