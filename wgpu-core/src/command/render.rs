@@ -2296,6 +2296,7 @@ pub(super) fn encode_render_pass(
     occlusion_query_set: Option<Arc<QuerySet>>,
     multiview_mask: Option<NonZeroU32>,
 ) -> Result<(), RenderPassError> {
+    #[cfg(dx12)] // d2r bundles1253: diagnostic timing is dx12-only
     let _t1253 = hal::timing1253::CoreSpan::new(hal::timing1253::C_RPASS); // d2r bundles1253 (diagnostic)
     let pass_scope = PassErrorScope::Pass;
 
@@ -3582,7 +3583,9 @@ fn execute_bundle(
     api_log!("RenderPass::execute_bundle {}", bundle.error_ident());
 
     // d2r bundles1253 (local authored patch, diagnostic only): execute_bundle phase timing.
+    #[cfg(dx12)] // d2r bundles1253: diagnostic timing is dx12-only
     let t1253 = hal::timing1253::begin();
+    #[cfg(dx12)] // d2r bundles1253: diagnostic timing is dx12-only
     hal::timing1253::core_add(hal::timing1253::C_N_BUNDLES, 1);
     let bundle = state.pass.base.tracker.bundles.insert_single(bundle);
 
@@ -3607,7 +3610,9 @@ fn execute_bundle(
         );
     }
 
+    #[cfg(dx12)] // d2r bundles1253: diagnostic timing is dx12-only
     hal::timing1253::core_end(hal::timing1253::C_B_PRE, t1253);
+    #[cfg(dx12)] // d2r bundles1253: diagnostic timing is dx12-only
     let t1253 = hal::timing1253::begin();
     let (buffer_init1253, texture_init1253) = bundle.init_actions1253(); // d2r bundles1253 cut 3
     state.pass.base.buffer_memory_init_actions.extend(
@@ -3621,8 +3626,11 @@ fn execute_bundle(
                     .check_action(action)
             }),
     );
+    #[cfg(dx12)] // d2r bundles1253: diagnostic timing is dx12-only
     hal::timing1253::core_end(hal::timing1253::C_B_BUFINIT, t1253);
+    #[cfg(dx12)] // d2r bundles1253: diagnostic timing is dx12-only
     let t1253 = hal::timing1253::begin();
+    #[cfg(dx12)] // d2r bundles1253: diagnostic timing is dx12-only
     hal::timing1253::core_add(hal::timing1253::C_N_TEXINIT, texture_init1253.len() as u64);
     for action in texture_init1253.iter() {
         state.pass.pending_discard_init_fixups.extend(
@@ -3634,7 +3642,9 @@ fn execute_bundle(
         );
     }
 
+    #[cfg(dx12)] // d2r bundles1253: diagnostic timing is dx12-only
     hal::timing1253::core_end(hal::timing1253::C_B_TEXINIT, t1253);
+    #[cfg(dx12)] // d2r bundles1253: diagnostic timing is dx12-only
     let t1253 = hal::timing1253::begin();
     unsafe {
         bundle.execute(
@@ -3654,11 +3664,14 @@ fn execute_bundle(
         }
     })?;
 
+    #[cfg(dx12)] // d2r bundles1253: diagnostic timing is dx12-only
     hal::timing1253::core_end(hal::timing1253::C_B_EXEC, t1253);
+    #[cfg(dx12)] // d2r bundles1253: diagnostic timing is dx12-only
     let t1253 = hal::timing1253::begin();
     unsafe {
         state.pass.scope.merge_render_bundle(&bundle.used)?;
     };
+    #[cfg(dx12)] // d2r bundles1253: diagnostic timing is dx12-only
     hal::timing1253::core_end(hal::timing1253::C_B_MERGE, t1253);
     state.reset_bundle();
     Ok(())
