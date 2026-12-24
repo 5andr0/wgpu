@@ -134,6 +134,7 @@ define_lock_ranks! {
         TEXTURE_CLEAR_MODE,
         TEXTURE_VIEWS,
         QUERY_SET_INITIALIZED_SLOTS,
+        RENDER_BUNDLE_NATIVE,
         // Uncomment this to see an interesting cycle.
         // COMMAND_BUFFER_DATA,
     }
@@ -206,6 +207,7 @@ define_lock_ranks! {
     rank HUB_EXTERNAL_TEXTURES "Hub::external_textures" followed by { }
     rank SHARED_TRACKER_INDEX_ALLOCATOR_INNER "SharedTrackerIndexAllocator::inner" followed by { }
     rank QUERY_SET_INITIALIZED_SLOTS "QuerySet::initialized_slots" followed by { }
+    rank RENDER_BUNDLE_NATIVE "RenderBundle::native_vk" followed by { }
     rank TEXTURE_BIND_GROUPS "Texture::bind_groups" followed by { }
     rank TEXTURE_CLEAR_MODE "Texture::clear_mode" followed by { }
     rank TEXTURE_VIEWS "Texture::views" followed by { }

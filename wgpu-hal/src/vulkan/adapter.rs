@@ -149,6 +149,9 @@ pub struct PhysicalDeviceFeatures {
     vulkan_memory_model: Option<vk::PhysicalDeviceVulkanMemoryModelFeaturesKHR<'static>>,
 
     shader_draw_parameters: Option<vk::PhysicalDeviceShaderDrawParametersFeatures<'static>>,
+
+    /// Features provided by `VK_EXT_nested_command_buffer`.
+    nested_command_buffer: Option<vk::PhysicalDeviceNestedCommandBufferFeaturesEXT<'static>>,
 }
 
 impl PhysicalDeviceFeatures {
@@ -241,6 +244,9 @@ impl PhysicalDeviceFeatures {
             info = info.push_next(feature);
         }
         if let Some(ref mut feature) = self.shader_draw_parameters {
+            info = info.push_next(feature);
+        }
+        if let Some(ref mut feature) = self.nested_command_buffer {
             info = info.push_next(feature);
         }
         info
@@ -660,6 +666,16 @@ impl PhysicalDeviceFeatures {
                 Some(
                     vk::PhysicalDeviceShaderDrawParametersFeatures::default()
                         .shader_draw_parameters(needed),
+                )
+            } else {
+                None
+            },
+            nested_command_buffer: if private_caps.native_bundles
+                && enabled_extensions.contains(&ext::nested_command_buffer::NAME)
+            {
+                Some(
+                    vk::PhysicalDeviceNestedCommandBufferFeaturesEXT::default()
+                        .nested_command_buffer(true),
                 )
             } else {
                 None
@@ -2191,6 +2207,13 @@ impl super::InstanceShared {
                 features2 = features2.push_next(next);
             }
 
+            if capabilities.supports_extension(ext::nested_command_buffer::NAME) {
+                let next = features
+                    .nested_command_buffer
+                    .insert(vk::PhysicalDeviceNestedCommandBufferFeaturesEXT::default());
+                features2 = features2.push_next(next);
+            }
+
             // `VK_KHR_shader_integer_dot_product` is promoted to 1.3
             if capabilities.device_api_version >= vk::API_VERSION_1_3
                 || capabilities.supports_extension(khr::shader_integer_dot_product::NAME)
@@ -2492,6 +2515,10 @@ impl super::Instance {
             shader_integer_dot_product: phd_features
                 .shader_integer_dot_product
                 .is_some_and(|ext| ext.shader_integer_dot_product != 0),
+            native_bundles: super::bundle::enabled()
+                && phd_features
+                    .nested_command_buffer
+                    .is_some_and(|ext| ext.nested_command_buffer != 0),
             shader_float_controls2: phd_features
                 .shader_float_controls2
                 .is_some_and(|ext| ext.shader_float_controls2 != 0),
@@ -2559,9 +2586,13 @@ impl super::Adapter {
     }
 
     pub fn required_device_extensions(&self, features: wgt::Features) -> Vec<&'static CStr> {
-        let (supported_extensions, unsupported_extensions) = self
-            .phd_capabilities
-            .get_required_extensions(features)
+        let mut required_extensions = self.phd_capabilities.get_required_extensions(features);
+        // Optional `VK_EXT_nested_command_buffer`, only of use with its feature
+        if self.private_caps.native_bundles {
+            required_extensions.push(ext::nested_command_buffer::NAME);
+        }
+
+        let (supported_extensions, unsupported_extensions) = required_extensions
             .iter()
             .partition::<Vec<&CStr>, _>(|&&extension| {
                 self.phd_capabilities.supports_extension(extension)
@@ -2982,6 +3013,9 @@ impl super::Adapter {
             private_caps: self.private_caps.clone(),
             features,
             workarounds: self.workarounds,
+            native_bundles: self.private_caps.native_bundles
+                && enabled_extensions.contains(&ext::nested_command_buffer::NAME),
+            native_bundles_alive: Default::default(),
             render_passes: Mutex::new(Default::default()),
             sampler_cache: Mutex::new(super::sampler::SamplerCache::new(
                 self.private_caps.maximum_samplers,

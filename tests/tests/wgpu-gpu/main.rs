@@ -59,6 +59,7 @@ mod primitive_index;
 mod query_set;
 mod queue_transfer;
 mod ray_tracing;
+mod render_bundle;
 mod render_pass_ownership;
 mod render_target;
 mod resolve_query_set_init;
@@ -148,6 +149,7 @@ fn all_tests() -> Vec<wgpu_test::GpuTestInitializer> {
     regression::issue_6467::all_tests(&mut tests);
     regression::issue_6827::all_tests(&mut tests);
     regression::issue_9115::all_tests(&mut tests);
+    render_bundle::all_tests(&mut tests);
     render_pass_ownership::all_tests(&mut tests);
     render_target::all_tests(&mut tests);
     resource_descriptor_accessor::all_tests(&mut tests);
