@@ -173,9 +173,7 @@ pub struct SnatchLock {
     lock: RwLock<()>,
 }
 
-/// d2r bundles1253 cut 4 (local authored patch): advanced on every exclusive acquisition of any
-/// snatch lock (every snatch needs one). A reader holding a shared snatch guard that sees the same
-/// epoch as at an earlier check under a shared guard knows that nothing was snatched in between.
+/// Unchanged between two shared guards: nothing a bind group or render bundle can use was snatched.
 static EPOCH1253: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// The current snatch epoch (see [`EPOCH1253`]); read while holding a shared snatch guard.
@@ -209,11 +207,17 @@ impl SnatchLock {
     /// wgpu work.
     #[track_caller]
     pub fn write(&self) -> ExclusiveSnatchGuard<'_> {
-        LockTrace::enter("write");
-        let guard = ExclusiveSnatchGuard(self.lock.write());
+        let guard = self.write_unbindable();
         // d2r bundles1253 cut 4 (local authored patch): advanced while the lock is held exclusively.
         EPOCH1253.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         guard
+    }
+
+    /// [`Self::write`] without advancing the epoch, for resources no bind group or bundle can use.
+    #[track_caller]
+    pub fn write_unbindable(&self) -> ExclusiveSnatchGuard<'_> {
+        LockTrace::enter("write");
+        ExclusiveSnatchGuard(self.lock.write())
     }
 
     #[track_caller]
