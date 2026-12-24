@@ -25,6 +25,7 @@ Otherwise, we manage a pool of `VkFence` objects behind each `hal::Fence`.
 !*/
 
 mod adapter;
+mod bundle;
 mod command;
 pub mod conv;
 mod descriptor;
@@ -36,9 +37,13 @@ mod semaphore_list;
 mod swapchain;
 
 pub use adapter::PhysicalDeviceFeatures;
+pub use bundle::{DynamicState, NativeBundle};
 
 use alloc::{boxed::Box, ffi::CString, sync::Arc, vec::Vec};
-use core::{borrow::Borrow, ffi::CStr, fmt, marker::PhantomData, mem, num::NonZeroU32};
+use core::{
+    borrow::Borrow, ffi::CStr, fmt, marker::PhantomData, mem, num::NonZeroU32,
+    sync::atomic::AtomicUsize,
+};
 
 use arrayvec::ArrayVec;
 use ash::{ext, khr, vk};
@@ -392,6 +397,10 @@ struct PrivateCapabilities {
     /// [`VK_KHR_shader_integer_dot_product`]: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_KHR_shader_integer_dot_product.html
     shader_integer_dot_product: bool,
 
+    /// True if render bundles are recorded into secondary command buffers: the adapter supports
+    /// `nestedCommandBuffer` from `VK_EXT_nested_command_buffer`, and it is not turned off.
+    native_bundles: bool,
+
     /// True if the adapter supports `shaderFloatControls2` from
     /// [`VK_KHR_shader_float_controls2`].
     ///
@@ -523,6 +532,9 @@ struct DeviceShared {
     private_caps: PrivateCapabilities,
     workarounds: Workarounds,
     features: wgt::Features,
+    /// See [`PrivateCapabilities::native_bundles`]; also needs the extension enabled.
+    native_bundles: bool,
+    native_bundles_alive: AtomicUsize,
     render_passes: Mutex<FastHashMap<RenderPassKey, vk::RenderPass>>,
     sampler_cache: Mutex<sampler::SamplerCache>,
     memory_allocations_counter: InternalCounter,
@@ -1092,6 +1104,10 @@ pub struct CommandEncoder {
     counters: Arc<wgt::HalCounters>,
 
     current_pipeline_is_multiview: bool,
+
+    pass: bundle::PassState,
+    /// Native bundles in this encoder's command buffers, kept until those are reset.
+    executed_bundles: Vec<Arc<NativeBundle>>,
 }
 
 impl Drop for CommandEncoder {
