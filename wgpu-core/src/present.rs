@@ -161,6 +161,20 @@ pub struct SurfaceOutput<T = id::TextureId> {
     pub texture: Option<T>,
 }
 
+/// Take the raw texture; without a binding usage no bundle can use it, so the snatch epoch is kept.
+fn snatch_surface_texture(texture: &resource::Texture) -> Option<resource::TextureInner> {
+    let unbindable = wgt::TextureUsages::RENDER_ATTACHMENT
+        | wgt::TextureUsages::COPY_SRC
+        | wgt::TextureUsages::COPY_DST;
+    let lock = &texture.device.snatchable_lock;
+    let mut guard = if unbindable.contains(texture.desc.usage) {
+        lock.write_unbindable()
+    } else {
+        lock.write()
+    };
+    texture.inner.snatch(&mut guard).maybe_valid()
+}
+
 impl Surface {
     pub fn get_current_texture(&self) -> Result<ResolvedSurfaceOutput, SurfaceError> {
         profiling::scope!("Surface::get_current_texture");
@@ -337,12 +351,7 @@ impl Queue {
 
         let device = &self.device;
 
-        let mut exclusive_snatch_guard = device.snatchable_lock.write();
-        let inner = texture
-            .inner
-            .snatch(&mut exclusive_snatch_guard)
-            .maybe_valid();
-        drop(exclusive_snatch_guard);
+        let inner = snatch_surface_texture(&texture);
 
         let result = match inner {
             None => return Err(SurfaceError::TextureDestroyed),
@@ -396,12 +405,7 @@ impl Surface {
             .take()
             .ok_or(SurfaceError::NothingToPresent)?;
 
-        let mut exclusive_snatch_guard = device.snatchable_lock.write();
-        let inner = texture
-            .inner
-            .snatch(&mut exclusive_snatch_guard)
-            .maybe_valid();
-        drop(exclusive_snatch_guard);
+        let inner = snatch_surface_texture(&texture);
 
         match inner {
             None => return Err(SurfaceError::TextureDestroyed),
@@ -508,5 +512,119 @@ impl Global {
         }
 
         surface.release()
+    }
+}
+
+#[cfg(all(test, feature = "noop"))]
+mod tests {
+    use super::*;
+    use crate::{instance::Instance, snatch::epoch1253};
+
+    /// The only test in this crate that creates a device, as the epoch is shared by all of them.
+    #[test]
+    fn snatch_epoch() {
+        let mut desc = wgt::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgt::Backends::NOOP;
+        desc.backend_options.noop.enable = true;
+        let instance = Instance::new("test", desc, None);
+        let adapter = instance.enumerate_adapters(wgt::Backends::NOOP, false);
+        let adapter = Arc::new(adapter.into_iter().next().unwrap());
+        let (device, queue) = adapter
+            .create_device_and_queue(&Default::default(), wgt::InstanceFlags::empty())
+            .unwrap();
+        let window = raw_window_handle::XlibWindowHandle::new(1);
+        let display = raw_window_handle::XlibDisplayHandle::new(None, 0);
+        let surface =
+            unsafe { instance.create_surface(Some(display.into()), window.into()) }.unwrap();
+
+        let texture_desc = |usage| resource::TextureDescriptor {
+            label: None,
+            size: wgt::Extent3d::default(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgt::TextureDimension::D2,
+            format: wgt::TextureFormat::Rgba8Unorm,
+            usage,
+            view_formats: Vec::new(),
+        };
+        let acquire = |usage| {
+            let texture = Arc::new(resource::Texture::new(
+                &device,
+                resource::TextureInner::Surface {
+                    raw: Box::new(hal::noop::Resource),
+                },
+                wgt::TextureUses::COLOR_TARGET,
+                &texture_desc(usage),
+                wgt::TextureFormatFeatures {
+                    allowed_usages: usage,
+                    flags: wgt::TextureFormatFeatureFlags::empty(),
+                },
+                resource::TextureClearMode::Surface {
+                    clear_view: ManuallyDrop::new(Box::new(hal::noop::Resource)),
+                },
+                true,
+            ));
+            device
+                .trackers
+                .lock()
+                .textures
+                .insert_single(&texture, wgt::TextureUses::UNINITIALIZED);
+            *surface.presentation.lock() = Some(Presentation {
+                device: device.clone(),
+                config: wgt::SurfaceConfiguration {
+                    usage,
+                    format: wgt::TextureFormat::Rgba8Unorm,
+                    color_space: Default::default(),
+                    width: 1,
+                    height: 1,
+                    present_mode: wgt::PresentMode::Fifo,
+                    desired_maximum_frame_latency: 2,
+                    alpha_mode: wgt::CompositeAlphaMode::Auto,
+                    view_formats: Vec::new(),
+                },
+                acquired_texture: Some(texture.clone()),
+            });
+            texture
+        };
+        let advances = |action: &dyn Fn()| {
+            let before = epoch1253();
+            action();
+            epoch1253() != before
+        };
+
+        let attachment = wgt::TextureUsages::RENDER_ATTACHMENT | wgt::TextureUsages::COPY_SRC;
+        for (usage, bindable) in [
+            (attachment, false),
+            (attachment | wgt::TextureUsages::TEXTURE_BINDING, true),
+            (attachment | wgt::TextureUsages::STORAGE_BINDING, true),
+        ] {
+            for present in [true, false] {
+                let texture = acquire(usage);
+                let advanced = advances(&|| {
+                    if present {
+                        queue.present(&surface).unwrap();
+                    } else {
+                        surface.discard().unwrap();
+                    }
+                });
+                assert_eq!(advanced, bindable, "{usage:?}, present: {present}");
+                texture
+                    .check_destroyed(&device.snatchable_lock.read())
+                    .unwrap_err();
+            }
+        }
+
+        let buffer = device
+            .create_buffer(&resource::BufferDescriptor {
+                label: None,
+                size: 16,
+                usage: wgt::BufferUsages::VERTEX,
+                mapped_at_creation: false,
+            })
+            .unwrap();
+        assert!(advances(&|| buffer.destroy()));
+        let (texture, error) = device.create_texture(&texture_desc(attachment));
+        assert!(error.is_none(), "{error:?}");
+        assert!(advances(&|| texture.destroy()));
     }
 }
