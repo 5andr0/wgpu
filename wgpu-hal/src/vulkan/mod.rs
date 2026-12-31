@@ -1290,6 +1290,8 @@ struct TempTextureViewKey {
 // be reset for reused encoders in `begin_encoding`.
 pub struct CommandEncoder {
     raw: vk::CommandPool,
+    /// Cached secondary buffers use the device's default queue family.
+    native_bundles: bool,
     device: Arc<DeviceShared>,
 
     /// The current command buffer, if `self` is in the ["recording"]

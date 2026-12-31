@@ -2191,6 +2191,8 @@ impl crate::Device for super::Device {
 
         Ok(super::CommandEncoder {
             raw,
+            native_bundles: self.shared.native_bundles
+                && desc.queue.family_index == self.shared.family_index,
             device: Arc::clone(&self.shared),
             active: vk::CommandBuffer::null(),
             bind_point: vk::PipelineBindPoint::default(),

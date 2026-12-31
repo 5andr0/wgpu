@@ -1074,7 +1074,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             self.device.raw.cmd_begin_render_pass(
                 self.active,
                 &vk_info,
-                if self.device.native_bundles {
+                if self.native_bundles {
                     vk::SubpassContents::INLINE_AND_SECONDARY_COMMAND_BUFFERS_EXT
                 } else {
                     vk::SubpassContents::INLINE
@@ -1083,7 +1083,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         };
         self.pass = super::bundle::PassState {
             raw: raw_pass,
-            takes_secondaries: self.device.native_bundles,
+            takes_secondaries: self.native_bundles,
             ..Default::default()
         };
         self.pass.dynamic.set_viewport(&vk_viewports[0]);

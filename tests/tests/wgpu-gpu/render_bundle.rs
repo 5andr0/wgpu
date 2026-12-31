@@ -259,6 +259,7 @@ impl Targets {
                 } else {
                     wgpu::TextureUsages::RENDER_ATTACHMENT
                 },
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             })
         };
