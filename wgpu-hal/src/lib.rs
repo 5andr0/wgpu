@@ -785,7 +785,7 @@ pub trait Surface: WasmNotSendSync {
     /// Some backends can't support a timeout when acquiring a texture. On these
     /// backends, `timeout` is ignored.
     ///
-    /// On macOS, this returns `Err(SurfaceError::Timeout)` when the window is
+    /// On macOS, this returns `Err(SurfaceError::Occluded)` when the window is
     /// not visible (minimized, fully occluded, or on another virtual desktop)
     /// to avoid blocking in `CAMetalLayer.nextDrawable()`.
     ///
@@ -1321,7 +1321,9 @@ pub trait Queue: WasmNotSendSync {
     ///   have synchronized to establish an ordering), then the first
     ///   submission's commands all complete execution before any of the second
     ///   submission's commands begin. All results produced by one submission
-    ///   are visible to the next.
+    ///   are visible to the next. This property is important for swapchain
+    ///   synchronization: only the first submission using an acquired surface
+    ///   texture waits for the texture to become available.
     ///
     /// - Within a submission, command buffers execute in the order in which they
     ///   appear in `command_buffers`. All results produced by one buffer are
