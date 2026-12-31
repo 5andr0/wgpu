@@ -1653,10 +1653,31 @@ impl RenderPassInfo {
                     });
                 }
 
-                texture_memory_actions.register_implicit_init(
-                    &resolve_view.parent,
-                    TextureInitRange::from(resolve_view.as_ref()),
-                );
+                // ResolveSubresource overwrites the destination, but D3D12 does
+                // not accept it as the first initialization of a placed or
+                // non-zeroed render target. Use the existing lazy clear only
+                // for owned DX12 color targets. Swapchain images and imported
+                // textures have separate initialization contracts.
+                let range = TextureInitRange::from(resolve_view.as_ref());
+                let needs_init = device.backend() == wgt::Backend::Dx12
+                    && matches!(
+                        *resolve_view.parent.clear_mode.read(),
+                        crate::resource::TextureClearMode::RenderPass { is_color: true, .. }
+                    );
+                if needs_init {
+                    pending_discard_init_fixups.extend(
+                        texture_memory_actions.register_init_action(
+                            &TextureInitTrackerAction {
+                                texture: resolve_view.parent.clone(),
+                                range,
+                                kind: MemoryInitKind::NeedsInitializedMemory,
+                            },
+                            None,
+                        ),
+                    );
+                } else {
+                    texture_memory_actions.register_implicit_init(&resolve_view.parent, range);
+                }
                 render_attachments
                     .push(resolve_view.to_render_attachment(wgt::TextureUses::COLOR_TARGET));
 
