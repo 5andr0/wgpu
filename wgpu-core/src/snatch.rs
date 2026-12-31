@@ -136,9 +136,9 @@ pub struct SnatchLock {
     lock: RwLock<()>,
 }
 
-/// d2r bundles1253 cut 4 (local authored patch): advanced on every exclusive acquisition of any
-/// snatch lock (every snatch needs one). A reader holding a shared snatch guard that sees the same
-/// epoch as at an earlier check under a shared guard knows that nothing was snatched in between.
+/// d2r bundles1253 cut 4 (local authored patch): advanced on every exclusive acquisition that may
+/// retire a resource usable by a bundle. A reader holding a shared snatch guard that sees the same
+/// epoch as at an earlier check under a shared guard knows that nothing bindable was snatched in between.
 #[cfg(any(all(dx12, feature = "std"), vulkan, all(test, feature = "noop")))]
 static EPOCH1253: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -173,12 +173,18 @@ impl SnatchLock {
     /// wgpu work.
     #[track_caller]
     pub fn write(&self) -> ExclusiveSnatchGuard<'_> {
-        LockTrace::enter("write");
-        let guard = ExclusiveSnatchGuard(self.lock.write());
+        let guard = self.write_unbindable();
         // d2r bundles1253 cut 4 (local authored patch): advanced while the lock is held exclusively.
         #[cfg(any(all(dx12, feature = "std"), vulkan, all(test, feature = "noop")))]
         EPOCH1253.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         guard
+    }
+
+    /// Exclusive access for an unbindable surface texture only.
+    #[track_caller]
+    pub(crate) fn write_unbindable(&self) -> ExclusiveSnatchGuard<'_> {
+        LockTrace::enter("write");
+        ExclusiveSnatchGuard(self.lock.write())
     }
 
     #[track_caller]
