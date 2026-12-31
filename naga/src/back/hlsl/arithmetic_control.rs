@@ -21,7 +21,7 @@
 //! DXC inlines functions and promotes local variables to values before it
 //! propagates `precise`, and it propagates over whole values before it splits
 //! vectors into scalars. The walk in [`controls_are_isolated`] follows these
-//! rules, which `naga/tests/naga/hlsl_inout.rs` exercises one by one:
+//! rules, which `naga/tests/hlsl_inout.rs` exercises one by one:
 //!
 //! - A vector operation is one value. Reading one component of its result
 //!   reads the whole operation and every component of each operand.
@@ -413,7 +413,7 @@ impl Flow {
 ///   carries no control, other than `abs`, `floor`, `ceil`, `trunc` and
 ///   `round`;
 /// - a conversion from a floating-point value to an integer, which is
-///   written with a clamp, or a bit cast that changes the component layout;
+///   written with a clamp, or a bit cast outside the same-shape 32-bit case;
 /// - `isnan` or `isinf`;
 /// - an argument of a function that is not an entry point, a call result, a
 ///   texture sample, a derivative, or any other expression not listed in the
@@ -655,7 +655,13 @@ pub(super) fn controls_are_isolated(
                 }
                 pending.extend(place.dynamic_indices.into_iter().map(operand));
             }
-            Expression::Unary { expr, .. } | Expression::Bitcast { expr, .. } => {
+            Expression::Unary { expr, .. } => pending.push(operand(expr)),
+            Expression::Bitcast { expr, .. } => {
+                // Only pass through direct 32-bit asfloat/asint/asuint casts.
+                // Repacking can introduce a wrapper call and extra operations.
+                if !direct_bitcast(inner(expr), inner(handle)) {
+                    return Err(line!());
+                }
                 pending.push(operand(expr));
             }
             Expression::As { expr, target } => {
@@ -722,4 +728,26 @@ pub(super) fn controls_are_isolated(
         }
     }
     Ok(())
+}
+
+fn direct_bitcast(src: &TypeInner, dst: &TypeInner) -> bool {
+    matches!(
+        (src.vector_size_and_scalar(), dst.vector_size_and_scalar()),
+        (Some((a, from)), Some((b, to))) if a == b && from.width == 4 && to.width == 4
+    )
+}
+
+#[test]
+fn direct_bitcasts_require_matching_32_bit_lanes() {
+    use crate::{Scalar, VectorSize};
+    use TypeInner::{Scalar as S, Vector};
+    let vec2 = |scalar| Vector {
+        size: VectorSize::Bi,
+        scalar,
+    };
+    assert!(direct_bitcast(&S(Scalar::I32), &S(Scalar::F32)));
+    assert!(direct_bitcast(&vec2(Scalar::U32), &vec2(Scalar::F32)));
+    assert!(!direct_bitcast(&S(Scalar::U32), &vec2(Scalar::F16)));
+    assert!(!direct_bitcast(&vec2(Scalar::F16), &S(Scalar::U32)));
+    assert!(!direct_bitcast(&S(Scalar::U64), &S(Scalar::I64)));
 }
