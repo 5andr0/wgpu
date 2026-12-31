@@ -159,6 +159,7 @@ define_lock_ranks! {
         TEXTURE_CLEAR_MODE,
         TEXTURE_INITIALIZATION_STATUS,
         TEXTURE_VIEWS,
+        RENDER_BUNDLE_NATIVE,
     }
     rank DEVICE_COMMAND_INDICES "Device::command_indices" followed by {
         COMMAND_BUFFER_DATA,
@@ -251,6 +252,7 @@ define_lock_ranks! {
     rank QUERY_SET_INITIALIZED_SLOTS "QuerySet::initialized_slots" followed by { }
     rank RESOURCE_POOL_INNER "ResourcePool::inner" followed by { }
     rank SHARED_TRACKER_INDEX_ALLOCATOR_INNER "SharedTrackerIndexAllocator::inner" followed by { }
+    rank RENDER_BUNDLE_NATIVE "RenderBundle::native_vk" followed by { }
     rank TEXTURE_BIND_GROUPS "Texture::bind_groups" followed by { }
     rank TEXTURE_CLEAR_MODE "Texture::clear_mode" followed by { }
     rank TEXTURE_INITIALIZATION_STATUS "Texture::initialization_status" followed by { }

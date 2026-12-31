@@ -626,6 +626,8 @@ impl RenderBundleEncoder {
             discard_hal_labels,
             #[cfg(all(dx12, feature = "std"))]
             native1253: Default::default(),
+            #[cfg(vulkan)]
+            native_vk: Default::default(),
         };
 
         let render_bundle = Arc::new(render_bundle);
@@ -1475,6 +1477,9 @@ pub struct RenderBundle {
     /// failed; the bundle is then replayed as before).
     #[cfg(all(dx12, feature = "std"))]
     native1253: std::sync::OnceLock<Option<native1253::Native>>,
+    /// The Vulkan secondary command buffers recorded from this bundle.
+    #[cfg(vulkan)]
+    native_vk: native_vk::NativeVk,
 }
 
 impl RenderBundle {
@@ -1546,6 +1551,8 @@ impl RenderBundle {
             init_full1253: None,
             #[cfg(all(dx12, feature = "std"))]
             native1253: Default::default(),
+            #[cfg(vulkan)]
+            native_vk: Default::default(),
             label: desc.label.to_string(),
             tracking_data: TrackingData::new(device.tracker_indices.bundles.clone()),
             discard_hal_labels: false,
@@ -1593,6 +1600,18 @@ impl RenderBundle {
         };
         #[cfg(not(all(dx12, feature = "std")))]
         let native: Option<Result<(), ExecutionError>> = None;
+        #[cfg(vulkan)]
+        let native = native.or_else(|| {
+            unsafe {
+                self.execute_native_vk(
+                    raw,
+                    indirect_draw_validation_resources,
+                    indirect_draw_validation_batcher,
+                    snatch_guard,
+                )
+            }
+            .then_some(Ok(()))
+        });
         match native {
             Some(result) => result?,
             None => unsafe {
@@ -1895,6 +1914,9 @@ mod init_dedup1253 {
             .collect()
     }
 }
+
+#[cfg(vulkan)]
+mod native_vk;
 
 /// d2r bundles1253 (local authored patch): D3D12 native bundles. `D2R_NATIVE_BUNDLE1253=0` turns
 /// them off (every render bundle is then replayed command by command, as upstream).

@@ -262,6 +262,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         // Reset some state in case the last renderpass was never ended.
         self.rpass_debug_marker_active = false;
         self.end_of_pass_timer_query = None;
+        self.pass = Default::default();
 
         let vk_info = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
@@ -311,6 +312,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 .raw
                 .reset_command_pool(self.raw, vk::CommandPoolResetFlags::default())
         };
+        self.executed_bundles.clear();
     }
 
     unsafe fn transition_buffers<'a, T>(&mut self, barriers: T)
@@ -599,9 +601,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 vk::QueryControlFlags::empty(),
             )
         };
+        self.pass.open_queries += 1;
     }
     unsafe fn end_query(&mut self, set: &super::QuerySet, index: u32) {
         unsafe { self.device.raw.cmd_end_query(self.active, set.raw, index) };
+        self.pass.open_queries = self.pass.open_queries.saturating_sub(1);
     }
     unsafe fn write_timestamp(&mut self, set: &super::QuerySet, index: u32) {
         unsafe {
@@ -1070,9 +1074,20 @@ impl crate::CommandEncoder for super::CommandEncoder {
             self.device.raw.cmd_begin_render_pass(
                 self.active,
                 &vk_info,
-                vk::SubpassContents::INLINE,
+                if self.device.native_bundles {
+                    vk::SubpassContents::INLINE_AND_SECONDARY_COMMAND_BUFFERS_EXT
+                } else {
+                    vk::SubpassContents::INLINE
+                },
             );
         };
+        self.pass = super::bundle::PassState {
+            raw: raw_pass,
+            takes_secondaries: self.device.native_bundles,
+            ..Default::default()
+        };
+        self.pass.dynamic.set_viewport(&vk_viewports[0]);
+        self.pass.dynamic.set_scissor(&render_area);
 
         self.bind_point = vk::PipelineBindPoint::GRAPHICS;
 
@@ -1082,6 +1097,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         unsafe {
             self.device.raw.cmd_end_render_pass(self.active);
         }
+        self.pass = Default::default();
 
         // After all other commands but before debug marker, so this is still seen as part of this pass.
         self.write_pass_end_timestamp_if_requested();
@@ -1157,7 +1173,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 self.active,
                 vk::PipelineBindPoint::GRAPHICS,
                 pipeline.raw,
-            )
+            );
+            self.restore_dynamic_state();
         };
     }
 
@@ -1197,6 +1214,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             min_depth: depth_range.start,
             max_depth: depth_range.end,
         }];
+        self.pass.dynamic.set_viewport(&vk_viewports[0]);
         unsafe {
             self.device
                 .raw
@@ -1214,6 +1232,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 height: rect.h,
             },
         }];
+        self.pass.dynamic.set_scissor(&vk_scissors[0]);
         unsafe {
             self.device
                 .raw
@@ -1221,6 +1240,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         };
     }
     unsafe fn set_stencil_reference(&mut self, value: u32) {
+        self.pass.dynamic.set_stencil_reference(value);
         unsafe {
             self.device.raw.cmd_set_stencil_reference(
                 self.active,
@@ -1230,6 +1250,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         };
     }
     unsafe fn set_blend_constants(&mut self, color: &[f32; 4]) {
+        self.pass.dynamic.set_blend_constants(color);
         unsafe { self.device.raw.cmd_set_blend_constants(self.active, color) };
     }
 

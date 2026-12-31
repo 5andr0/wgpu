@@ -139,11 +139,11 @@ pub struct SnatchLock {
 /// d2r bundles1253 cut 4 (local authored patch): advanced on every exclusive acquisition of any
 /// snatch lock (every snatch needs one). A reader holding a shared snatch guard that sees the same
 /// epoch as at an earlier check under a shared guard knows that nothing was snatched in between.
-#[cfg(all(dx12, feature = "std"))]
+#[cfg(any(all(dx12, feature = "std"), vulkan, all(test, feature = "noop")))]
 static EPOCH1253: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// The current snatch epoch (see [`EPOCH1253`]); read while holding a shared snatch guard.
-#[cfg(all(dx12, feature = "std"))]
+#[cfg(any(all(dx12, feature = "std"), vulkan, all(test, feature = "noop")))]
 pub(crate) fn epoch1253() -> u64 {
     EPOCH1253.load(core::sync::atomic::Ordering::Relaxed)
 }
@@ -176,7 +176,7 @@ impl SnatchLock {
         LockTrace::enter("write");
         let guard = ExclusiveSnatchGuard(self.lock.write());
         // d2r bundles1253 cut 4 (local authored patch): advanced while the lock is held exclusively.
-        #[cfg(all(dx12, feature = "std"))]
+        #[cfg(any(all(dx12, feature = "std"), vulkan, all(test, feature = "noop")))]
         EPOCH1253.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         guard
     }
