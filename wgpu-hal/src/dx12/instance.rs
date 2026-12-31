@@ -85,9 +85,10 @@ impl crate::Instance for super::Instance {
                         )
                     })?
                 }
-                wgt::Dx12Compiler::Fxc => CompilerContainer::new_fxc().map_err(|e| {
-                    crate::InstanceError::with_source(String::from("Failed to load FXC"), e)
-                })?,
+                wgt::Dx12Compiler::Fxc => CompilerContainer::select_fxc(
+                    desc.backend_options.dx12.dxc_denormal_mode,
+                    None,
+                )?,
                 wgt::Dx12Compiler::Auto => {
                     if cfg!(static_dxc) {
                         // Prefer static DXC if its compiled in
@@ -102,17 +103,13 @@ impl crate::Instance for super::Instance {
                         let dynamic = CompilerContainer::new_dynamic_dxc("dxcompiler.dll".into());
                         match dynamic {
                             Ok(v) => v,
-                            Err(super::shader_compilation::GetContainerError::FailedToLoad(..)) => {
-                                // If it can't be found load FXC
-                                CompilerContainer::new_fxc().map_err(|e| {
-                                    crate::InstanceError::with_source(
-                                        String::from("Failed to load FXC"),
-                                        e,
-                                    )
-                                })?
-                            }
+                            Err(
+                                e @ super::shader_compilation::GetContainerError::FailedToLoad(..),
+                            ) => CompilerContainer::select_fxc(
+                                desc.backend_options.dx12.dxc_denormal_mode,
+                                Some(e),
+                            )?,
                             Err(e) => {
-                                // If another error occurs when loading static DXC return that error
                                 return Err(crate::InstanceError::with_source(
                                     String::from("Failed to load dynamic DXC"),
                                     e,

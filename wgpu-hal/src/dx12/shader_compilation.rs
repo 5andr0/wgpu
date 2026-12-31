@@ -73,7 +73,27 @@ impl CompilerContainer {
         }
     }
 
-    pub(super) fn new_fxc() -> Result<Self, GetContainerError> {
+    /// Only the default denormal policy can use FXC. In Auto mode keep
+    /// the DXC load error when there is no compatible fallback compiler.
+    pub(super) fn select_fxc(
+        mode: Option<wgt::DxcDenormalMode>,
+        dxc_load_error: Option<GetContainerError>,
+    ) -> Result<Self, crate::InstanceError> {
+        if mode.is_some() {
+            return Err(match dxc_load_error {
+                Some(e) => {
+                    crate::InstanceError::with_source(String::from("Failed to load dynamic DXC"), e)
+                }
+                None => crate::InstanceError::new(String::from(
+                    "An explicit DXC denormal mode requires DXC; FXC was selected",
+                )),
+            });
+        }
+        Self::new_fxc()
+            .map_err(|e| crate::InstanceError::with_source(String::from("Failed to load FXC"), e))
+    }
+
+    fn new_fxc() -> Result<Self, GetContainerError> {
         FxcLib::new_dynamic().map(|fxc| Self::Fxc(CompilerFxc { fxc }))
     }
 
@@ -864,6 +884,36 @@ mod denormal_mode_tests {
                 .with_denormal_mode(mode)
                 .unwrap();
             assert_eq!(container.denormal_mode(), mode);
+        }
+    }
+
+    #[test]
+    fn denormal_auto_requires_dxc_only_for_explicit_modes() {
+        let missing = || {
+            let result =
+                CompilerContainer::new_dynamic_dxc("nonexistent-wgpu-denormal-test.dll".into());
+            match result {
+                Err(e @ GetContainerError::FailedToLoad(..)) => Some(e),
+                _ => panic!("expected missing compiler library"),
+            }
+        };
+        for mode in [Any, Preserve, FlushToZero] {
+            let Err(auto) = CompilerContainer::select_fxc(Some(mode), missing()) else {
+                panic!("unexpected Auto fallback to FXC");
+            };
+            assert_eq!(auto.message, "Failed to load dynamic DXC");
+            assert!(auto.source.is_some());
+            let Err(explicit) = CompilerContainer::select_fxc(Some(mode), None) else {
+                panic!("unexpected explicit FXC selection");
+            };
+            assert!(explicit.message.contains("FXC was selected"));
+            assert!(explicit.source.is_none());
+        }
+        for error in [None, missing()] {
+            assert!(matches!(
+                CompilerContainer::select_fxc(None, error),
+                Ok(CompilerContainer::Fxc(_))
+            ));
         }
     }
 
