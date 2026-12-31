@@ -533,9 +533,9 @@ mod tests {
         desc.backend_options.noop.enable = true;
         let instance = Instance::new("test", desc, None);
         let adapter = instance.enumerate_adapters(wgt::Backends::NOOP, false);
-        let adapter = Arc::new(adapter.into_iter().next().unwrap());
+        let adapter = adapter.into_iter().next().unwrap();
         let (device, queue) = adapter
-            .create_device_and_queue(&Default::default(), wgt::InstanceFlags::empty())
+            .request_device(&Default::default())
             .unwrap();
         let window = raw_window_handle::XlibWindowHandle::new(1);
         let display = raw_window_handle::XlibDisplayHandle::new(None, 0);
@@ -550,6 +550,7 @@ mod tests {
             dimension: wgt::TextureDimension::D2,
             format: wgt::TextureFormat::Rgba8Unorm,
             usage,
+            texture_binding_view_dimension: None,
             view_formats: Vec::new(),
         };
         let acquire = |usage| {
@@ -568,6 +569,7 @@ mod tests {
                     clear_view: ManuallyDrop::new(Box::new(hal::noop::Resource)),
                 },
                 true,
+                None,
             ));
             device
                 .trackers
@@ -625,11 +627,9 @@ mod tests {
                 size: 16,
                 usage: wgt::BufferUsages::VERTEX,
                 mapped_at_creation: false,
-            })
-            .unwrap();
+            });
         assert!(advances(&|| buffer.destroy()));
-        let (texture, error) = device.create_texture(&texture_desc(attachment));
-        assert!(error.is_none(), "{error:?}");
+        let texture = device.create_texture(&texture_desc(attachment));
         assert!(advances(&|| texture.destroy()));
     }
 }
