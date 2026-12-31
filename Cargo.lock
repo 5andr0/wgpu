@@ -2443,7 +2443,9 @@ dependencies = [
  "log",
  "num_cpus",
  "pico-args",
+ "serde",
  "shell-words",
+ "toml",
  "which 8.0.7",
 ]
 
@@ -4998,6 +5000,7 @@ dependencies = [
  "anyhow",
  "approx",
  "arrayvec",
+ "ash",
  "bitflags 2.13.2",
  "bytemuck",
  "cargo_metadata",
