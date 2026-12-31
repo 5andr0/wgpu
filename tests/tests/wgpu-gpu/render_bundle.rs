@@ -3,7 +3,7 @@
 
 use wgpu::util::DeviceExt;
 use wgpu_test::{
-    fail, gpu_test, FailureCase, GpuTestConfiguration, GpuTestInitializer, TestParameters,
+    apply, fail, gpu_test, FailureCase, GpuTestConfiguration, GpuTestInitializer, TestParameters,
     TestingContext,
 };
 
@@ -379,7 +379,7 @@ fn assert_recorded(ctx: &TestingContext) {
     }
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static RENDER_BUNDLE_DYNAMIC_STATE: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default().expect_fail(FailureCase::webgl2()))
     .run_async(dynamic_state);
@@ -453,7 +453,7 @@ async fn dynamic_state(ctx: TestingContext) {
     assert_recorded(&ctx);
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static RENDER_BUNDLE_MULTISAMPLE_RESOLVE: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default().expect_fail(FailureCase::webgl2()))
     .run_async(multisample_resolve);
@@ -490,7 +490,7 @@ async fn multisample_resolve(ctx: TestingContext) {
     assert_recorded(&ctx);
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static RENDER_BUNDLE_IN_OCCLUSION_QUERY: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default().expect_fail(FailureCase::webgl2()))
     .run_async(in_occlusion_query);
@@ -547,7 +547,7 @@ async fn in_occlusion_query(ctx: TestingContext) {
     assert_recorded(&ctx);
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static RENDER_BUNDLE_DESTROYED_RESOURCE: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default().expect_fail(FailureCase::webgl2()))
     .run_async(destroyed_resource);
@@ -579,7 +579,7 @@ async fn destroyed_resource(ctx: TestingContext) {
     }
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static RENDER_BUNDLE_DROPPED_IN_FLIGHT: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default().expect_fail(FailureCase::webgl2()))
     .run_async(dropped_in_flight);
@@ -617,7 +617,7 @@ async fn dropped_in_flight(ctx: TestingContext) {
     }
 }
 
-#[gpu_test]
+#[apply(gpu_test!)]
 static RENDER_BUNDLE_4_THREADS: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default().expect_fail(FailureCase::webgl2()))
     .run_async(four_threads);
